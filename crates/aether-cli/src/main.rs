@@ -1,19 +1,26 @@
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use aether_audio::{
+    AudioEngine, CpalOutput, DefaultSourceOpener, EngineCommand, EngineConfig, EngineEvent,
+    SourceSpec, list_output_devices, render_file_with_fx,
+};
 use aether_db::Db;
 use aether_db::repo::artworks;
 use aether_db::repo::media_files::{self, NewMediaFile};
 use aether_db::repo::roots;
 use aether_db::repo::tracks::{self, NewTrack};
 use aether_domain::{
-    Availability, MediaFileKind, Origin, RootLocation, ScanMode, ScanTicket, TrackQuery,
-    TrackScope, TrackSort,
+    Availability, CompressorParams, DelayParams, DspParams, EqBand, EqParams, FilterKind, FxParams,
+    LimiterMode, MediaFileKind, Origin, ReverbParams, RootLocation, ScanMode, ScanTicket,
+    SessionId, SpeedMode, StereoParams, TrackQuery, TrackScope, TrackSort,
 };
 use aether_library::{ScanConfig, Scanner};
 use clap::{Parser, Subcommand, ValueEnum};
+use crossbeam_channel::bounded;
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +78,29 @@ enum Command {
         #[arg(long)]
         threads: Option<usize>,
     },
+    /// Play one or more audio files gaplessly on the default output device (stdin: p=pause/resume, s <sec>=seek, n=next, q=quit).
+    Play {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, default_value_t = 1.0)]
+        volume: f32,
+    },
+    /// Offline Sound Lab DSP render & CPU load benchmark on an audio file.
+    Fx {
+        file: PathBuf,
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        pitch: i16,
+        #[arg(long, default_value_t = false)]
+        varispeed: bool,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        gain: f32,
+        #[arg(long, default_value_t = false)]
+        full_chain: bool,
+        #[arg(long)]
+        target_rate: Option<u32>,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -93,7 +123,243 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             threads,
         } => run_scan(dir, db, cache, mode.into(), threads),
         Command::BenchScan { count, threads } => run_bench_scan(count, threads),
+        Command::Play { files, volume } => run_play(files, volume),
+        Command::Fx {
+            file,
+            speed,
+            pitch,
+            varispeed,
+            gain,
+            full_chain,
+            target_rate,
+        } => run_fx(file, speed, pitch, varispeed, gain, full_chain, target_rate),
     }
+}
+
+fn run_play(files: Vec<PathBuf>, volume: f32) -> Result<(), Box<dyn std::error::Error>> {
+    let devices = list_output_devices();
+    if let Some(def) = devices.iter().find(|d| d.is_default) {
+        println!(
+            "Output device: {} (total {} devices)",
+            def.name,
+            devices.len()
+        );
+    }
+
+    let (ev_tx, ev_rx) = bounded(128);
+    let lost = Arc::new(AtomicBool::new(false));
+    let output = CpalOutput::new(None, Arc::clone(&lost));
+    let engine = AudioEngine::spawn_with_device_lost(
+        EngineConfig::default(),
+        Arc::new(DefaultSourceOpener),
+        Box::new(output),
+        lost,
+        ev_tx,
+    )?;
+
+    engine.send(EngineCommand::SetVolume(volume.clamp(0.0, 1.0)));
+    let mut idx = 0usize;
+    let load_track = |eng: &AudioEngine, i: usize, list: &[PathBuf]| {
+        eng.send(EngineCommand::Load {
+            session: SessionId((i + 1) as u64),
+            source: SourceSpec::File(list[i].clone()),
+            start_ms: 0,
+            autoplay: true,
+            gain_db: 0.0,
+        });
+        if i + 1 < list.len() {
+            eng.send(EngineCommand::Preload {
+                session: SessionId((i + 2) as u64),
+                source: SourceSpec::File(list[i + 1].clone()),
+                gain_db: 0.0,
+            });
+        }
+    };
+    load_track(&engine, idx, &files);
+    println!(
+        "Playing {} — commands: [p]ause/resume, [s <sec>] seek, [n]ext, [q]uit",
+        files[idx].display()
+    );
+
+    let (cmd_tx, cmd_rx) = bounded::<String>(16);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut paused = false;
+    loop {
+        while let Ok(line) = cmd_rx.try_recv() {
+            let trimmed = line.trim();
+            if trimmed == "q" {
+                engine.shutdown();
+                return Ok(());
+            } else if trimmed == "p" {
+                paused = !paused;
+                engine.send(if paused {
+                    EngineCommand::Pause
+                } else {
+                    EngineCommand::Play
+                });
+                println!("{}", if paused { "Paused" } else { "Playing" });
+            } else if trimmed == "n" {
+                if idx + 1 < files.len() {
+                    idx += 1;
+                    load_track(&engine, idx, &files);
+                    println!("Next -> {}", files[idx].display());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("s ")
+                && let Ok(secs) = rest.trim().parse::<u64>()
+            {
+                engine.send(EngineCommand::Seek { ms: secs * 1000 });
+            }
+        }
+
+        match ev_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(EngineEvent::Started {
+                session,
+                duration_ms,
+                format,
+            }) => {
+                println!(
+                    "Started session {} ({} Hz, {} ch, dur {:?} ms)",
+                    session.0, format.sample_rate, format.channels, duration_ms
+                );
+            }
+            Ok(EngineEvent::Transitioned { from, to }) => {
+                idx = (to.0 as usize).saturating_sub(1);
+                println!("Gapless transition {} -> {}", from.0, to.0);
+                if idx + 1 < files.len() {
+                    engine.send(EngineCommand::Preload {
+                        session: SessionId((idx + 2) as u64),
+                        source: SourceSpec::File(files[idx + 1].clone()),
+                        gain_db: 0.0,
+                    });
+                }
+            }
+            Ok(EngineEvent::Ended { session }) => {
+                println!("Ended session {}", session.0);
+                break;
+            }
+            Ok(EngineEvent::Error { error, .. }) => {
+                eprintln!("Audio error: {error}");
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    engine.shutdown();
+    Ok(())
+}
+
+fn run_fx(
+    file: PathBuf,
+    speed: f32,
+    pitch: i16,
+    varispeed: bool,
+    gain: f32,
+    full_chain: bool,
+    target_rate: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fx = if full_chain {
+        let freqs = [
+            31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+        ];
+        let mut bands: [EqBand; 10] = std::array::from_fn(|i| EqBand {
+            enabled: true,
+            kind: FilterKind::Peaking,
+            freq_hz: freqs[i],
+            gain_db: if i == 1 {
+                3.5
+            } else if i == 5 {
+                -1.5
+            } else {
+                0.0
+            },
+            q: 1.414,
+        });
+        bands[0].kind = FilterKind::LowShelf;
+        bands[9].kind = FilterKind::HighShelf;
+        FxParams {
+            version: 1,
+            eq: Some(EqParams {
+                preamp_db: 0.0,
+                bands,
+            }),
+            compressor: Some(CompressorParams {
+                threshold_db: -14.0,
+                ratio: 3.0,
+                attack_ms: 10.0,
+                release_ms: 120.0,
+                makeup_db: 1.0,
+                mix: 0.8,
+            }),
+            delay: Some(DelayParams {
+                time_ms: 280.0,
+                feedback: 0.35,
+                damping_hz: 6000.0,
+                mix: 0.2,
+            }),
+            reverb: Some(ReverbParams {
+                room_size: 0.7,
+                decay: 0.6,
+                predelay_ms: 25.0,
+                damping: 0.4,
+                width: 0.9,
+                mix: 0.25,
+            }),
+            stereo: StereoParams {
+                balance: 0.0,
+                width: 1.15,
+                mono: false,
+                swap_lr: false,
+            },
+            limiter: LimiterMode::Auto,
+        }
+    } else {
+        FxParams::default()
+    };
+
+    let params = DspParams {
+        speed,
+        pitch_cents: pitch,
+        speed_mode: if varispeed {
+            SpeedMode::Varispeed
+        } else {
+            SpeedMode::Independent
+        },
+        gain_db: gain,
+        replaygain_db: 0.0,
+        fx,
+        stems: None,
+    };
+
+    let t0 = Instant::now();
+    let (fmt, samples) = render_file_with_fx(&file, params, target_rate)?;
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let audio_s = (samples.len() / 2) as f64 / f64::from(fmt.sample_rate);
+    let cpu_pct = if audio_s > 0.0 {
+        (elapsed_s / audio_s) * 100.0
+    } else {
+        0.0
+    };
+    let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    println!(
+        "Rendered {:.2} s ({} Hz, {} ch, {} frames) in {:.2} ms | CPU load: {:.2}% real-time | peak: {:.4}",
+        audio_s,
+        fmt.sample_rate,
+        fmt.channels,
+        samples.len() / 2,
+        elapsed_s * 1000.0,
+        cpu_pct,
+        peak
+    );
+    Ok(())
 }
 
 fn run_scan(

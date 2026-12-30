@@ -7,10 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aether-audio.workspace = true
 aether-db.workspace = true
 aether-domain.workspace = true
 aether-library.workspace = true
 clap.workspace = true
+crossbeam-channel.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true
 tracing.workspace = true

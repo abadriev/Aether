@@ -17,8 +17,8 @@ Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=2"
 Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=2","-ac","2","-c:a","libmp3lame","-b:a","320k",(Join-Path $outDir "sine.mp3"))
 Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=2","-ac","2","-c:a","pcm_s16le",(Join-Path $outDir "sine.wav"))
 Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2","-ac","2","-c:a","libvorbis","-q:a","6",(Join-Path $outDir "sine.ogg"))
-Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=480:sample_rate=48000:duration=2","-ac","2","-c:a","libopus","-b:a","160k",(Join-Path $outDir "sine.opus"))
-Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=480:sample_rate=48000:duration=2","-ac","2","-c:a","libopus","-b:a","160k","-f","webm",(Join-Path $outDir "sine.webm"))
+Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2","-ac","2","-c:a","libopus","-b:a","160k",(Join-Path $outDir "sine.opus"))
+Run-Ffmpeg @("-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2","-ac","2","-c:a","libopus","-b:a","160k","-f","webm",(Join-Path $outDir "sine.webm"))
 
 # Split continuous 4s sine into two 2s gapless FLAC halves
 $full = Join-Path $outDir "_gapless_full.wav"

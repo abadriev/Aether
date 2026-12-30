@@ -1,0 +1,25 @@
+[package]
+name = "aether-audio"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aether-domain.workspace = true
+biquad.workspace = true
+cpal.workspace = true
+crossbeam-channel.workspace = true
+opus2.workspace = true
+parking_lot.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+signalsmith-stretch.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true
+tempfile.workspace = true
