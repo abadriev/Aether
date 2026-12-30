@@ -1,0 +1,303 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use aether_db::Db;
+use aether_db::repo::media_files::{self, NewMediaFile};
+use aether_db::repo::roots;
+use aether_db::repo::tracks::{self, NewTrack};
+use aether_domain::{
+    Availability, MediaFileKind, Origin, RootLocation, TrackQuery, TrackScope, TrackSort,
+};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "aether-cli",
+    about = "Headless test and benchmark harness for Aether core"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate N synthetic tracks and benchmark bulk insert, FTS5 prefix search, and window fetch.
+    BenchDb {
+        #[arg(long, default_value_t = 50_000)]
+        count: usize,
+        #[arg(long, default_value_t = 100)]
+        queries: usize,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::BenchDb {
+            count,
+            queries,
+            path,
+        } => run_bench_db(count, queries, path),
+    }
+}
+
+fn run_bench_db(
+    count: usize,
+    queries: usize,
+    path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _tmp = if path.is_none() {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let db_path = match path {
+        Some(p) => p,
+        None => _tmp
+            .as_ref()
+            .ok_or("missing tempdir")?
+            .path()
+            .join("bench_50k.db"),
+    };
+    if db_path.exists() {
+        std::fs::remove_file(&db_path)?;
+    }
+
+    let open_start = Instant::now();
+    let db = Db::open(&db_path)?;
+    let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "SQLite version: {} | open+migrate: {:.2} ms",
+        db.sqlite_version(),
+        open_ms
+    );
+
+    let root_id = db.writer().exec(|tx| {
+        roots::add(
+            tx,
+            &RootLocation {
+                path: "C:/Music/Synthetic".to_string(),
+                bookmark: None,
+            },
+        )
+    })?;
+
+    let artists = [
+        "Linkin Park",
+        "Daft Punk",
+        "Radiohead",
+        "Кино",
+        "Ёлка",
+        "Aphex Twin",
+        "Boards of Canada",
+        "Burial",
+        "Massive Attack",
+        "Portishead",
+        "M83",
+        "Nujabes",
+        "Björk",
+        "Deftones",
+        "Four Tet",
+        "Bicep",
+    ];
+    let albums = [
+        "Meteora",
+        "Discovery",
+        "OK Computer",
+        "Группа крови",
+        "Точки расставлены",
+        "Selected Ambient Works",
+        "Geogaddi",
+        "Untrue",
+        "Mezzanine",
+        "Dummy",
+        "Hurry Up, We're Dreaming",
+        "Modal Soul",
+        "Homogenic",
+        "White Pony",
+        "There Is Love in You",
+        "Isles",
+    ];
+    let titles = [
+        "Midnight",
+        "Shadow",
+        "Electric",
+        "Echo",
+        "Dream",
+        "Pulse",
+        "Velvet",
+        "Horizon",
+        "Звезда",
+        "Север",
+        "Прованс",
+        "Свет",
+        "Drift",
+        "Signal",
+        "Glass",
+        "Nocturne",
+    ];
+
+    let insert_start = Instant::now();
+    let batch_size = 5000usize;
+    let mut inserted = 0usize;
+    while inserted < count {
+        let take = batch_size.min(count - inserted);
+        let start_idx = inserted;
+        let mut batch = Vec::with_capacity(take);
+        for offset in 0..take {
+            let idx = start_idx + offset;
+            let a = artists[idx % artists.len()];
+            let al = albums[(idx / 5) % albums.len()];
+            let w1 = titles[idx % titles.len()];
+            let w2 = titles[(idx / 11) % titles.len()];
+            batch.push(NewTrack {
+                title: format!("{w1} {w2} #{idx}"),
+                artist_display: a.to_string(),
+                album_id: None,
+                album_title_for_fts: Some(al.to_string()),
+                track_no: Some((idx % 16) as u32 + 1),
+                disc_no: Some(1),
+                year: Some(1990 + (idx % 36) as i32),
+                genre: None,
+                duration_ms: 170_000 + (idx % 180) as u32 * 1000,
+                isrc: None,
+                origin: Origin::Local,
+                availability: Availability::Offline,
+                in_library: true,
+                artwork_id: None,
+                replaygain_track_db: None,
+                replaygain_album_db: None,
+                now_ms: 1_700_000_000_000 + idx as i64,
+            });
+        }
+
+        db.writer().exec(move |tx| {
+            let ids = tracks::insert_batch(tx, &batch)?;
+            for (offset, tid) in ids.into_iter().enumerate() {
+                let idx = start_idx + offset;
+                let is_flac = idx % 2 == 0;
+                media_files::insert(
+                    tx,
+                    &NewMediaFile {
+                        track_id: tid,
+                        kind: MediaFileKind::Local,
+                        root_id: Some(root_id),
+                        path: if is_flac {
+                            format!("track_{idx}.flac")
+                        } else {
+                            format!("track_{idx}.mp3")
+                        },
+                        size_bytes: if is_flac { 35_000_000 } else { 8_000_000 },
+                        mtime_ns: 1_700_000_000_000_000_000,
+                        partial_hash: None,
+                        file_ext: if is_flac { "flac" } else { "mp3" }.to_string(),
+                        codec: if is_flac { "flac" } else { "mp3" }.to_string(),
+                        container: Some(if is_flac { "flac" } else { "mp3" }.to_string()),
+                        sample_rate: Some(if is_flac { 96_000 } else { 44_100 }),
+                        channels: Some(2),
+                        bit_depth: if is_flac { Some(24) } else { None },
+                        bitrate_kbps: if is_flac { None } else { Some(320) },
+                        scanned_at: 1_700_000_000_000,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        inserted += take;
+    }
+    let insert_elapsed = insert_start.elapsed();
+    println!(
+        "Inserted {} tracks (+ media_files + FTS5) in {:.3} s ({:.0} tracks/s)",
+        count,
+        insert_elapsed.as_secs_f64(),
+        count as f64 / insert_elapsed.as_secs_f64()
+    );
+
+    let sample_queries = [
+        "lin mid",
+        "daf dis",
+        "елк пров",
+        "кин звез",
+        "bjo hom",
+        "rad ok",
+        "aphex sel",
+        "bur unt",
+        "mas mez",
+        "m83 hur",
+    ];
+
+    let mut search_latencies: Vec<Duration> = Vec::with_capacity(queries);
+    let mut total_hits = 0usize;
+    for i in 0..queries {
+        let q = sample_queries[i % sample_queries.len()];
+        let t0 = Instant::now();
+        let hits = db
+            .readers()
+            .read_interruptible_search(|conn| tracks::search_track_ids_fts(conn, q, 50))?;
+        search_latencies.push(t0.elapsed());
+        total_hits += hits.len();
+    }
+    search_latencies.sort();
+    let p50 = percentile(&search_latencies, 50);
+    let p95 = percentile(&search_latencies, 95);
+    let p99 = percentile(&search_latencies, 99);
+    println!(
+        "FTS5 prefix search ({} runs, total hits {}): p50={:.2} ms | p95={:.2} ms | p99={:.2} ms",
+        queries,
+        total_hits,
+        p50.as_secs_f64() * 1000.0,
+        p95.as_secs_f64() * 1000.0,
+        p99.as_secs_f64() * 1000.0
+    );
+
+    let list_start = Instant::now();
+    let all_ids = db.readers().read(|conn| {
+        tracks::open_list_ids(
+            conn,
+            &TrackQuery {
+                scope: TrackScope::Library,
+                sort: TrackSort::AddedDesc,
+                filter: None,
+            },
+        )
+    })?;
+    let list_ms = list_start.elapsed().as_secs_f64() * 1000.0;
+
+    let win_start = Instant::now();
+    let window_slice = &all_ids[..all_ids.len().min(100)];
+    let rows = db
+        .readers()
+        .read(|conn| tracks::fetch_rows_by_ids(conn, window_slice))?;
+    let win_ms = win_start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "open_list({} IDs): {:.2} ms | fetch_rows(100): {:.2} ms (got {} rows)",
+        all_ids.len(),
+        list_ms,
+        win_ms,
+        rows.len()
+    );
+
+    let db_bytes = std::fs::metadata(&db_path)?.len();
+    println!(
+        "DB file size: {:.2} MB",
+        db_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    db.shutdown()?;
+    Ok(())
+}
+
+fn percentile(sorted: &[Duration], pct: usize) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let idx = ((sorted.len() * pct) / 100).min(sorted.len() - 1);
+    sorted[idx]
+}
