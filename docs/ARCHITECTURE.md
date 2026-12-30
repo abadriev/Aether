@@ -1,0 +1,1127 @@
+# Aether — архитектура (v0.1, проект)
+
+> Все цифры производительности в этом документе — **целевые бюджеты**, а не замеры. Реальные значения фиксируются в `docs/PERF_BUDGET.md` по мере прохождения этапов.
+> Версии зависимостей здесь намеренно не закреплены: они фиксируются на Этапе 1 через `cargo add` / `flutter pub add` и `Cargo.lock` / `pubspec.lock`.
+
+---
+
+## 0. Решения в одной таблице
+
+| Область | Выбор | Главная причина |
+|---|---|---|
+| Ядро (вся логика) | **Rust**, edition 2024, Cargo workspace | Нет GC → предсказуемая память и real-time-безопасный аудиопоток; один код компилируется под Windows/macOS/iOS/Android |
+| UI | **Flutter** (Dart AOT, рендерер Impeller) + **flutter_rust_bridge v2** | Один UI-код на 4 платформы, GPU-рендер, виртуализированные списки; на порядок легче Electron/WebView |
+| БД | **SQLite** (`rusqlite`, bundled) + **FTS5**, WAL, STRICT-таблицы | Встраиваемая, мгновенно открывается, полнотекстовый поиск по префиксам за миллисекунды |
+| Декодирование | **symphonia** (+ `libopus`-биндинг для Opus) | Чистый Rust: MP3, FLAC, WAV, OGG Vorbis, AAC/ALAC; поддержка gapless-обрезки |
+| Вывод звука | **cpal** | WASAPI / CoreAudio / AAudio из одного API |
+| Метаданные/обложки | **lofty** | ID3v1/v2, Vorbis Comments, MP4, APE, FLAC Picture |
+| Ресемплинг | **rubato** | Качественный ресемплер без аллокаций в рабочем цикле |
+| Буфер RT-потока | **rtrb** (lock-free SPSC) | Без блокировок и аллокаций в аудиоколбэке |
+| Сеть/асинхронность | **tokio** (ограниченный пул) + **reqwest** (rustls) | Загрузки и API никогда не трогают UI- и аудиопотоки |
+| Системный плеер | **souvlaki** на десктопе | Windows SMTC (медиаклавиши, оверлей громкости), macOS Now Playing |
+
+### Граница по Spotify (важно для этапа 5)
+Spotify Web API отдаёт только **метаданные** (поиск, треки, альбомы, плейлисты, ISRC); сам звук защищён Widevine DRM, и обход DRM в эту архитектуру **не закладывается**. Поэтому Spotify в Aether — это провайдер каталога и импорта плейлистов, а аудио для офлайна получает отдельный слой `AudioResolver`: SoundCloud (потоки, которые отдаёт официальный API), совпадение с уже имеющимися локальными файлами (по ISRC / название+исполнитель+длительность) и будущие источники через тот же интерфейс.
+
+---
+
+## 1. Стек и обоснование
+
+### 1.1 Ядро — Rust
+- **Память**: детерминированное освобождение (RAII), нет пауз GC → аудиоколбэк не прерывается сборщиком мусора, RSS не «дышит».
+- **Real-time аудио**: можно гарантировать отсутствие аллокаций и блокировок в колбэке (`assert_no_alloc` в debug-сборках).
+- **Портируемость**: `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-linux-android` — одна кодовая база ядра; меняются только UI-оболочка и реализация `PlatformHost`.
+- **Экосистема**: symphonia, cpal, lofty, rusqlite, tokio, reqwest закрывают 100% нужд ядра без C++.
+
+### 1.2 UI — Flutter + flutter_rust_bridge v2
+| Кандидат | Почему не выбран |
+|---|---|
+| Electron | Встроенный Chromium: самое высокое потребление RAM, медленный холодный старт |
+| Tauri 2 | Мобильные платформы есть, но WebView2 — многопроцессный (несколько процессов msedgewebview2), DOM-виртуализация больших списков и JS GC; по RAM проигрывает Flutter |
+| Compose Multiplatform | На десктопе это JVM: базовое потребление памяти JVM-процесса высокое |
+| Avalonia / .NET MAUI | Второй управляемый рантайм с GC рядом с Rust-ядром; MAUI на Windows — поверх WinUI |
+| Qt/QML | Зрелый и лёгкий, но ядро на C++ (нет безопасности памяти), JS-движок QML, ограничения LGPL при статической линковке на iOS |
+| Slint | Самый низкий RAM, но поддержка iOS молодая; оставлен как запасной вариант «lite»-UI для десктопа — ядро от UI не зависит |
+| Нативный UI ×4 (WinUI/SwiftUI/Compose) | Лучшее качество, но 4 UI-кодбазы — противоречит требованию «минимальные переделки» |
+
+Flutter-выбор подтверждается **спайком на Этапе 1** (пустое окно + frb + список на 50k строк): замер idle RSS и времени до первого кадра на Windows. Если цифры не устроят — UI меняется без изменений в ядре, потому что весь контракт проходит через `aether-ffi`.
+
+### 1.3 БД — SQLite
+- Открытие файла + миграция `user_version` — единицы миллисекунд; сразу можно отдавать первую страницу списка.
+- **FTS5** с токенайзером `unicode61 remove_diacritics 2` и префиксными индексами (`prefix='2 3'`) — поиск «по мере набора» по десяткам тысяч треков.
+- WAL: читатели не блокируют писателя (сканер пишет пачками, UI в это время читает).
+- STRICT-таблицы ловят ошибки типов на этапе вставки.
+- Отклонены: KV-хранилища (redb/sled — нет реляционных запросов и FTS), БД на стороне Dart (данные оказались бы в UI-изоляте, а владелец данных — ядро).
+
+### 1.4 Аудио
+| Задача | Крейт | Примечание |
+|---|---|---|
+| Контейнеры и кодеки | `symphonia` | MP3, FLAC, WAV/AIFF, OGG Vorbis, AAC, ALAC; `enable_gapless` для MP3 (LAME) / AAC |
+| Opus | биндинг к `libopus` | Нативного Opus-декодера в symphonia на момент проектирования нет — **проверить на Этапе 3** |
+| Вывод | `cpal` | Windows WASAPI (shared mode), macOS/iOS CoreAudio, Android AAudio |
+| Ресемплинг | `rubato` | Если частота файла ≠ частоте устройства |
+| Кольцевой буфер | `rtrb` | Один производитель (поток декодера) → один потребитель (колбэк) |
+| Метаданные | `lofty` | Теги + встроенные обложки |
+| Контроль RT | `assert_no_alloc` | Только debug: паника при аллокации в колбэке |
+
+### 1.5 Прочие крейты ядра
+`tokio` (rt-multi-thread, 2 воркера), `tokio-util` (`CancellationToken`), `reqwest` (rustls), `serde`/`serde_json`, `thiserror`, `tracing` + `tracing-appender` (лог в файл с ротацией), `crossbeam-channel`, `parking_lot`, `rayon` (ограниченный пул для сканера), `jwalk` (параллельный обход каталогов), `notify` (+ debouncer), `blake3`, `fast_image_resize` + `image` (миниатюры), `unicode-normalization`, `keyring` (Windows Credential Manager / macOS Keychain), `oauth2` (PKCE), `async-trait`, `zeroize`, `souvlaki`, `dirs`.
+Тесты: `criterion` (бенчмарки), `wiremock` (мок API провайдеров), `tempfile`.
+Лицензии контролирует `cargo-deny` (для App Store недопустимы GPL-зависимости).
+
+---
+
+## 2. Архитектура
+
+### 2.1 Слои и направление зависимостей
+
+```mermaid
+flowchart TD
+    UI["Flutter UI (Dart): виджеты, контроллеры Riverpod, кэш строк"]
+    FFI["aether-ffi: тонкие функции + DTO (flutter_rust_bridge)"]
+    CORE["aether-core: фасад AetherCore, сервисы, EventBus, ListHandle"]
+    LIB["aether-library: сканер, метаданные, обложки, watcher"]
+    AUD["aether-audio: движок воспроизведения"]
+    PROV["aether-providers: Spotify (каталог), SoundCloud, matcher, OAuth"]
+    DL["aether-downloads: менеджер загрузок, кэш, квоты"]
+    DB["aether-db: SQLite, миграции, репозитории, FTS"]
+    DOM["aether-domain: типы, ID, ошибки, нормализация (без IO)"]
+    HOST["PlatformHost (трейт): пути, секреты, медиасессия, доступ к файлам"]
+
+    UI --> FFI --> CORE
+    CORE --> LIB & AUD & PROV & DL & DB
+    CORE --> HOST
+    LIB --> DB
+    DL --> DB
+    DL --> PROV
+    LIB & AUD & PROV & DL & DB --> DOM
+```
+
+**Правила слоёв (обязательные для всех исполнителей):**
+1. `aether-domain` не зависит ни от чего, кроме `serde`/`thiserror`. Никакого IO.
+2. Нижние крейты не знают друг о друге, кроме явно нарисованных стрелок. `aether-audio` не знает о БД и сети — получает только `SourceSpec` и `SourceOpener`.
+3. **Единственная публичная точка входа** для любого UI — `aether-core::AetherCore`. `aether-ffi` только переводит типы и не содержит логики.
+4. Платформенные различия — только за трейтом `PlatformHost` (и feature-флагами `desktop` / `mobile` в `aether-core`).
+5. UI никогда не получает «все треки»: только размер списка и окна строк по запросу.
+6. UI не получает байты изображений через FFI — только относительные пути к готовым миниатюрам на диске.
+
+### 2.2 Модель потоков
+
+```mermaid
+flowchart LR
+    subgraph RT["Реальное время"]
+        CB["Аудиоколбэк cpal: читает rtrb, громкость, fade; ноль аллокаций и блокировок"]
+    end
+    subgraph AE["aether-audio"]
+        DEC["Поток декодера: symphonia → rubato → gain → rtrb"]
+        CTL["Управляющий поток движка: команды, пересоздание потока cpal, события позиции"]
+    end
+    subgraph BG["Фон"]
+        TOK["tokio, 2 воркера: HTTP, OAuth, загрузки"]
+        SCAN["rayon, N = min(ядра-1, 4), пониженный приоритет: разбор тегов и обложек"]
+        DBW["Поток писателя БД: пакетные транзакции"]
+        DBR["Пул читателей БД: 2–4 соединения"]
+    end
+    UI2["UI-поток Flutter"]
+
+    UI2 -- "команды (не блокируют)" --> CTL
+    CTL --> DEC --> CB
+    SCAN -- "ограниченный канал (backpressure)" --> DBW
+    TOK --> DBW
+    UI2 -- "async-запросы" --> DBR
+    CTL & DBW & TOK -- "CoreEvent через EventBus (коалесцированные)" --> UI2
+```
+
+| Поток | Что делает | Чего не делает никогда |
+|---|---|---|
+| Аудиоколбэк | Копирует сэмплы из `rtrb` в буфер устройства, применяет громкость и короткий fade, увеличивает атомарный счётчик сыгранных фреймов | Не аллоцирует, не блокирует мьютексы, не шлёт в каналы, не логирует, не освобождает (drop) объекты |
+| Декодер | Читает пакеты, декодирует, ресемплирует, пишет в кольцо; держит текущую и предзагруженную сессию | Не ходит в сеть и в БД |
+| Управляющий поток движка | Принимает `EngineCommand`, пересоздаёт поток cpal при смене/потере устройства, выдаёт `Position` ≤ 4 Гц | Не декодирует |
+| tokio | Сеть, OAuth, загрузки, таймеры | Не выполняет CPU-тяжёлую работу (для неё `spawn_blocking`/rayon) |
+| rayon (сканер) | `lofty`-разбор, хэш, извлечение и масштабирование обложек | Не пишет в БД напрямую — только в ограниченный канал писателя |
+| Писатель БД | Единственное соединение на запись, транзакции по 500 строк или 100 мс | Не обслуживает чтение UI |
+| Читатели БД | Запросы списков, поиск, детали | Не пишут |
+
+### 2.3 Ответственность крейтов
+
+| Крейт | Отвечает за | Публикует |
+|---|---|---|
+| `aether-domain` | ID-ньютайпы, перечисления, строки DTO, `CoreError`, нормализация строк для поиска, дробные индексы порядка | Чистые типы и функции |
+| `aether-db` | Схема, миграции, PRAGMA, писатель/читатели, репозитории, построение FTS-запросов | `Db`, `DbWriter`, `*Repo` |
+| `aether-library` | Обход корней, инкрементальное сравнение, разбор тегов, обложки, наблюдение за ФС | `Scanner`, `ScanProgress` |
+| `aether-audio` | Декодирование, вывод, ресемплинг, gapless, перемотка, устройства | `AudioEngine`, `EngineCommand`, `EngineEvent` |
+| `aether-providers` | OAuth (PKCE), HTTP-клиент с rate limit, Spotify-каталог, SoundCloud-каталог и резолвер, matcher | `CatalogProvider`, `AudioResolver`, `ProviderAuth` |
+| `aether-downloads` | Очередь заданий, докачка (HTTP Range), HLS-сегменты, проверка файла, атомарная публикация, квота и LRU-вытеснение | `DownloadManager`, `CacheManager` |
+| `aether-core` | Оркестрация: очередь ↔ движок, предзагрузка следующего трека, сохранение состояния, реестр `ListHandle`, EventBus | `AetherCore` и `*Api` |
+| `aether-ffi` | Обёртки для flutter_rust_bridge, DTO-маппинг, `StreamSink` событий | Сгенерированный Dart API |
+| `aether-cli` | Безголовый стенд для каждого этапа: `scan`, `search`, `play`, `download`, `bench` | Бинарник для проверки ядра без UI |
+
+### 2.4 Контракты модулей
+
+Ниже — **замороженные сигнатуры**. Менять их можно только через ADR в `docs/adr/`. Тела функций пишут исполнители этапов.
+
+#### 2.4.1 `aether-domain`
+```rust
+// ids.rs — все ID это ньютайпы над i64 (rowid SQLite), не взаимозаменяемы
+pub struct TrackId(pub i64);       pub struct AlbumId(pub i64);
+pub struct ArtistId(pub i64);      pub struct PlaylistId(pub i64);
+pub struct PlaylistItemId(pub i64); pub struct QueueItemId(pub i64);
+pub struct DownloadJobId(pub i64); pub struct ArtworkId(pub i64);
+pub struct RootId(pub i64);
+
+#[repr(u8)] pub enum ProviderId { Spotify = 1, SoundCloud = 2 }
+#[repr(u8)] pub enum Origin { Local = 0, Spotify = 1, SoundCloud = 2 }
+#[repr(u8)] pub enum Availability { Offline = 0, RemoteOnly = 1, Downloading = 2, Missing = 3, Unavailable = 4 }
+
+pub struct ExternalId { pub provider: ProviderId, pub id: String }
+
+/// Строка для списков — минимальный набор для отрисовки одной строки.
+pub struct TrackRow {
+    pub id: TrackId,
+    pub title: String,
+    pub artist_display: String,
+    pub album_title: Option<String>,
+    pub duration_ms: u32,
+    pub origin: Origin,
+    pub availability: Availability,
+    pub artwork_thumb: Option<String>, // путь относительно cache_dir, 96 px
+}
+
+pub enum TrackScope { Library, Offline, Album(AlbumId), Artist(ArtistId), Playlist(PlaylistId) }
+pub enum TrackSort { AddedDesc, Title, Artist, Album, Duration }
+pub struct TrackQuery { pub scope: TrackScope, pub sort: TrackSort, pub filter: Option<String> }
+
+/// Непрозрачный дескриптор снимка списка ID, живущего в ядре.
+pub struct ListHandle(pub u64);
+pub struct ListInfo { pub handle: ListHandle, pub len: u32, pub library_version: u64 }
+
+#[derive(thiserror::Error)]
+pub enum CoreError {
+    NotFound, InvalidArgument(String), Db(String), Io(String),
+    Audio(String), Network(String), Auth { provider: ProviderId },
+    RateLimited { retry_after_ms: u64 }, Cancelled, Unsupported(String),
+}
+
+pub mod normalize { pub fn for_search(s: &str) -> String; } // NFKD, удаление диакритики, lower, «ё»→«е», схлопывание пробелов
+pub mod fractional_index { pub fn between(a: Option<&str>, b: Option<&str>) -> String; } // base62-ключи порядка
+```
+
+#### 2.4.2 `aether-core` — публичный фасад (единственный вход для UI)
+```rust
+pub struct CoreConfig {
+    pub cache_limit_bytes: u64,      // квота для невыбранного (неприколотого) кэша
+    pub download_concurrency: u8,    // по умолчанию 3
+    pub scan_threads: Option<u8>,    // None = min(ядра-1, 4)
+}
+
+pub struct AetherCore { /* Arc<Inner> */ }
+
+impl AetherCore {
+    /// Бюджет: ≤ 50 мс. Открыть БД, мигрировать, восстановить очередь и состояние.
+    /// НЕ сканирует, НЕ ходит в сеть, НЕ открывает аудиоустройство (оно открывается лениво при первом Play).
+    pub fn start(cfg: CoreConfig, host: Arc<dyn PlatformHost>) -> Result<Self, CoreError>;
+
+    /// Поток событий. Первое сообщение для нового подписчика — CoreEvent::Snapshot.
+    pub fn events(&self) -> EventStream;
+
+    pub fn library(&self)   -> LibraryApi;
+    pub fn search(&self)    -> SearchApi;
+    pub fn playback(&self)  -> PlaybackApi;
+    pub fn queue(&self)     -> QueueApi;
+    pub fn playlists(&self) -> PlaylistApi;
+    pub fn offline(&self)   -> OfflineApi;
+    pub fn auth(&self)      -> AuthApi;
+
+    /// Сохранить состояние, остановить движок и пулы; join потоков с таймаутом 2 с.
+    pub fn shutdown(self) -> Result<(), CoreError>;
+}
+
+impl LibraryApi {
+    pub async fn add_root(&self, loc: RootLocation) -> Result<RootId, CoreError>;
+    pub async fn remove_root(&self, id: RootId) -> Result<(), CoreError>;
+    pub fn scan(&self, mode: ScanMode) -> ScanTicket;          // мгновенно; прогресс — CoreEvent::Scan
+    pub fn cancel_scan(&self, t: ScanTicket);
+    pub async fn open_list(&self, q: TrackQuery) -> Result<ListInfo, CoreError>;
+    pub async fn rows(&self, h: ListHandle, start: u32, count: u16) -> Result<Vec<TrackRow>, CoreError>; // count ≤ 256
+    pub fn close_list(&self, h: ListHandle);
+    pub async fn track_details(&self, id: TrackId) -> Result<TrackDetails, CoreError>;
+    pub async fn albums(&self, sort: AlbumSort, start: u32, count: u16) -> Result<(u32, Vec<AlbumRow>), CoreError>;
+    pub async fn artists(&self, start: u32, count: u16) -> Result<(u32, Vec<ArtistRow>), CoreError>;
+}
+
+impl SearchApi {
+    /// Локальный FTS. Новый вызов прерывает предыдущий (sqlite3_interrupt). Бюджет p95 ≤ 10 мс на 50k треков.
+    pub async fn local(&self, text: String, limit: u16) -> Result<LocalSearchResult, CoreError>;
+    /// Удалённый поиск. Результаты по каждому провайдеру — CoreEvent::RemoteSearch. Новый тикет отменяет старый.
+    pub fn remote(&self, text: String, providers: Vec<ProviderId>) -> SearchTicket;
+}
+
+impl PlaybackApi {                     // все методы мгновенные, подтверждение — через события
+    pub fn play_list(&self, h: ListHandle, start_index: u32, origin: QueueOrigin);
+    pub fn play_tracks(&self, ids: Vec<TrackId>, start_index: u32, origin: QueueOrigin);
+    pub fn play_item(&self, item: QueueItemId);
+    pub fn pause(&self); pub fn resume(&self); pub fn toggle(&self);
+    pub fn next(&self); pub fn previous(&self);       // previous: >3 с → в начало трека
+    pub fn seek(&self, ms: u64);
+    pub fn set_volume(&self, v: f32);                 // 0.0..=1.0, кривая громкости — в ядре
+    pub fn set_output_device(&self, id: Option<DeviceId>);
+    pub fn output_devices(&self) -> Vec<OutputDevice>;
+    pub fn snapshot(&self) -> PlaybackSnapshot;
+}
+
+impl QueueApi {
+    pub async fn window(&self, start: u32, count: u16) -> Result<QueueWindow, CoreError>; // + version
+    pub fn enqueue(&self, ids: Vec<TrackId>, at: EnqueuePos);   // Next | End
+    pub fn move_item(&self, item: QueueItemId, before: Option<QueueItemId>);
+    pub fn remove(&self, items: Vec<QueueItemId>);
+    pub fn clear(&self);
+    pub fn set_shuffle(&self, on: bool);
+    pub fn set_repeat(&self, mode: RepeatMode);                 // Off | All | One
+}
+
+impl PlaylistApi {
+    pub async fn list(&self) -> Result<Vec<PlaylistRow>, CoreError>;
+    pub async fn create(&self, name: String) -> Result<PlaylistId, CoreError>;
+    pub async fn rename(&self, id: PlaylistId, name: String) -> Result<(), CoreError>;
+    pub async fn delete(&self, id: PlaylistId) -> Result<(), CoreError>;
+    pub async fn add_tracks(&self, id: PlaylistId, ids: Vec<TrackId>, before: Option<PlaylistItemId>) -> Result<(), CoreError>;
+    pub async fn move_items(&self, id: PlaylistId, items: Vec<PlaylistItemId>, before: Option<PlaylistItemId>) -> Result<(), CoreError>;
+    pub async fn remove_items(&self, id: PlaylistId, items: Vec<PlaylistItemId>) -> Result<(), CoreError>;
+    pub fn import(&self, url: String) -> ImportTicket;          // ссылка на плейлист Spotify/SoundCloud
+}
+
+impl OfflineApi {
+    /// Создаёт трек (RemoteOnly), external_ref и задание загрузки. Возвращается сразу.
+    pub async fn add_remote_to_library(&self, key: RemoteKey) -> Result<TrackId, CoreError>;
+    pub fn pause(&self, job: DownloadJobId);  pub fn resume(&self, job: DownloadJobId);
+    pub fn cancel(&self, job: DownloadJobId); pub fn retry(&self, job: DownloadJobId);
+    pub fn pause_all(&self); pub fn resume_all(&self);
+    pub async fn jobs(&self, filter: JobFilter) -> Result<Vec<DownloadJobRow>, CoreError>;
+    pub async fn cache_usage(&self) -> Result<CacheUsage, CoreError>;
+    pub async fn set_cache_limit(&self, bytes: u64) -> Result<(), CoreError>;
+}
+
+impl AuthApi {
+    pub async fn login(&self, p: ProviderId) -> Result<(), CoreError>;    // открывает браузер через host.open_url
+    pub fn deliver_redirect(&self, url: String);                          // мобильные: deep link → ядро
+    pub async fn logout(&self, p: ProviderId) -> Result<(), CoreError>;
+    pub fn state(&self, p: ProviderId) -> AuthState;
+}
+
+pub enum CoreEvent {
+    Snapshot(CoreSnapshot),
+    Playback(PlaybackEvent),                 // смена состояния/трека; позиция ≤ 4 Гц, UI интерполирует сам
+    QueueChanged { version: u64 },
+    LibraryChanged { version: u64, scope: ChangeScope }, // коалесцируется за 250 мс
+    Scan(ScanProgress),                      // ≤ 5 Гц
+    Download(DownloadEvent),                 // прогресс по заданию ≤ 4 Гц, «последнее значение побеждает»
+    RemoteSearch { ticket: SearchTicket, provider: ProviderId, result: Result<RemoteSearchPage, CoreError> },
+    Import(ImportProgress),
+    Auth { provider: ProviderId, state: AuthState },
+    Notice(CoreError),                       // нефатальная ошибка для показа пользователю
+}
+
+/// RemoteTrack — результат удалённого поиска. key указывает в LRU-кэш ядра (в памяти, ≤ 2000 записей),
+/// поэтому UI не гоняет полные метаданные обратно через FFI.
+pub struct RemoteTrack {
+    pub key: RemoteKey, pub provider: ProviderId, pub title: String, pub artist_display: String,
+    pub album_title: Option<String>, pub duration_ms: u32, pub artwork_url: Option<String>,
+    pub playable_offline: OfflineAbility,   // Resolvable | NeedsMatch | NotAvailable
+}
+```
+
+#### 2.4.3 `PlatformHost` — всё платформенное
+```rust
+pub trait PlatformHost: Send + Sync + 'static {
+    fn paths(&self) -> PlatformPaths;                                      // data_dir, cache_dir, temp_dir
+    fn secrets(&self) -> Arc<dyn SecretStore>;
+    fn media_session(&self) -> Arc<dyn MediaSessionBridge>;
+    fn open_url(&self, url: &str) -> Result<(), CoreError>;
+    /// Android SAF (content://) и iOS security-scoped bookmarks. На десктопе не используется.
+    fn open_platform_media(&self, r: &PlatformMediaRef) -> Result<Box<dyn MediaSource>, CoreError>;
+    fn network_state(&self) -> NetworkState;                               // Offline | Metered | Unmetered
+    fn power_state(&self) -> PowerState;                                   // энергосбережение → троттлинг сканера
+    fn request_background_audio(&self) -> Result<(), CoreError>;           // iOS AVAudioSession / Android foreground service
+}
+
+pub trait SecretStore: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<zeroize::Zeroizing<String>>, CoreError>;
+    fn set(&self, key: &str, value: &str) -> Result<(), CoreError>;
+    fn delete(&self, key: &str) -> Result<(), CoreError>;
+}
+
+pub trait MediaSessionBridge: Send + Sync {
+    fn set_now_playing(&self, np: &NowPlaying);         // название, исполнитель, путь к обложке, длительность
+    fn set_status(&self, s: PlaybackStatus, position_ms: u64);
+    fn set_handler(&self, h: Box<dyn Fn(MediaKey) + Send + Sync>); // Play/Pause/Next/Prev/Seek
+}
+```
+На Windows/macOS реализация полностью на Rust (`desktop_host.rs`: `dirs` + `keyring` + `souvlaki`). На iOS/Android часть методов реализуется тонкими модулями на Swift/Kotlin, которые Dart вызывает через platform channels и передаёт результат в ядро через FFI-функции `host_*`.
+
+| Задача | Windows | macOS | iOS | Android |
+|---|---|---|---|---|
+| Вывод звука | cpal WASAPI | cpal CoreAudio | cpal CoreAudio + AVAudioSession | cpal AAudio |
+| Медиаклавиши / «сейчас играет» | souvlaki → SMTC | souvlaki → Now Playing | MPNowPlayingInfoCenter | MediaSession |
+| Фоновое воспроизведение | не нужно | не нужно | Background Audio mode | Foreground service |
+| Секреты | Credential Manager | Keychain | Keychain | Keystore |
+| Доступ к файлам | прямые пути | пути / bookmarks (если App Store) | document picker + bookmarks | SAF `content://` → fd |
+| Наблюдение за ФС | notify (ReadDirectoryChangesW) | notify (FSEvents) | нет — пересканирование при возврате в приложение | нет — MediaStore / пересканирование |
+
+#### 2.4.4 `aether-audio`
+```rust
+pub trait MediaSource: std::io::Read + std::io::Seek + Send + Sync + 'static {
+    fn byte_len(&self) -> Option<u64>;
+    fn is_seekable(&self) -> bool;
+    fn hint(&self) -> FormatHint;              // расширение / mime
+}
+
+pub enum SourceSpec {
+    File(PathBuf),
+    /// Файл, который ещё докачивается (.part). Чтение за пределами скачанного блокирует ПОТОК ДЕКОДЕРА
+    /// (не колбэк) на condvar и шлёт EngineEvent::Buffering.
+    Growing { path: PathBuf, progress: Arc<DownloadProgressCell> },
+    Platform(PlatformMediaRef),
+}
+
+pub trait SourceOpener: Send + Sync { fn open(&self, s: &SourceSpec) -> Result<Box<dyn MediaSource>, AudioError>; }
+
+/// Абстракция вывода — нужна для офлайн-тестов (рендер в память без устройства).
+pub trait AudioOutput: Send {
+    fn start(&mut self, consumer: rtrb::Consumer<f32>, shared: Arc<RtShared>) -> Result<StreamFormat, AudioError>;
+    fn stop(&mut self);
+}
+// Реализации: CpalOutput (рабочая), CaptureOutput (тесты: пишет всё в Vec<f32>), NullOutput.
+
+pub struct EngineConfig { pub ring_ms: u32 /* 300 */, pub device: Option<DeviceId>, pub resample: ResampleQuality }
+
+pub struct AudioEngine { /* cmd_tx */ }
+impl AudioEngine {
+    pub fn spawn(cfg: EngineConfig, opener: Arc<dyn SourceOpener>, output: Box<dyn AudioOutput>,
+                 events: crossbeam_channel::Sender<EngineEvent>) -> Result<Self, AudioError>;
+    pub fn send(&self, cmd: EngineCommand);    // try_send в ограниченный канал; повторные Seek схлопываются
+    pub fn shutdown(self);                     // join потоков; поток cpal уничтожается на управляющем потоке
+}
+
+pub enum EngineCommand {
+    Load { session: SessionId, source: SourceSpec, start_ms: u64, autoplay: bool, gain_db: f32 },
+    Preload { session: SessionId, source: SourceSpec, gain_db: f32 },   // следующий трек для gapless
+    CancelPreload,
+    Play, Pause, Stop,
+    Seek { ms: u64 },
+    SetVolume(f32),
+    SetDevice(Option<DeviceId>),
+}
+
+pub enum EngineEvent {
+    State { session: Option<SessionId>, state: EngineState },          // Idle | Loading | Playing | Paused | Stopped
+    Started { session: SessionId, duration_ms: Option<u64>, format: StreamFormat },
+    Position { session: SessionId, ms: u64, at: std::time::Instant },
+    Transitioned { from: SessionId, to: SessionId },                    // gapless-переход фактически прозвучал
+    Ended { session: SessionId },
+    Buffering { session: SessionId, on: bool },
+    Error { session: Option<SessionId>, error: AudioError },
+    DeviceLost, DevicesChanged,
+    Stats(EngineStats),                                                 // underruns, заполненность кольца
+}
+```
+
+#### 2.4.5 `aether-providers`
+```rust
+#[async_trait::async_trait]
+pub trait CatalogProvider: Send + Sync {
+    fn id(&self) -> ProviderId;
+    async fn search(&self, q: &str, kinds: SearchKinds, page: PageReq, cancel: CancellationToken) -> Result<RemoteSearchPage, ProviderError>;
+    async fn track(&self, id: &str) -> Result<RemoteTrackMeta, ProviderError>;       // включая ISRC, если есть
+    async fn playlist(&self, id: &str, cancel: CancellationToken) -> Result<RemotePlaylist, ProviderError>; // постранично внутри
+    fn parse_url(&self, url: &str) -> Option<RemoteEntityRef>;
+}
+
+#[async_trait::async_trait]
+pub trait AudioResolver: Send + Sync {
+    fn id(&self) -> ResolverId;                                    // SoundCloud | LocalMatch | ...
+    /// Кандидаты со скорингом. Дескриптор кандидата стабилен (не содержит подписанных URL с истечением срока).
+    async fn resolve(&self, meta: &RemoteTrackMeta, cancel: CancellationToken) -> Result<Vec<AudioCandidate>, ProviderError>;
+    /// Свежий URL/план загрузки непосредственно перед скачиванием (подписанные URL протухают).
+    async fn fetch_plan(&self, c: &AudioCandidate) -> Result<FetchPlan, ProviderError>; // Progressive{url} | Hls{segments} | LocalFile{path}
+}
+
+#[async_trait::async_trait]
+pub trait ProviderAuth: Send + Sync {
+    async fn login(&self, host: &dyn PlatformHost, cancel: CancellationToken) -> Result<(), ProviderError>; // PKCE + loopback 127.0.0.1
+    async fn access_token(&self) -> Result<AccessToken, ProviderError>;  // refresh по требованию, single-flight
+    async fn logout(&self) -> Result<(), ProviderError>;
+}
+```
+Matcher (`matcher.rs`): 1) точное совпадение ISRC; 2) нормализованные «исполнитель + название» (без «feat.», «Remastered», скобок) + длительность ±3 с; порог скоринга настраивается; ниже порога — `NeedsMatch`, пользователь подтверждает вручную.
+
+#### 2.4.6 `aether-downloads`
+```rust
+pub struct DownloadManager { /* ... */ }
+impl DownloadManager {
+    pub fn start(db: DbWriter, resolvers: Arc<ResolverRegistry>, http: HttpClient,
+                 store: CacheStore, cfg: DownloadConfig, events: EventSink) -> Self;
+    pub fn enqueue(&self, track: TrackId, candidate: AudioCandidate, priority: i32) -> Result<DownloadJobId, CoreError>;
+    pub fn control(&self, job: DownloadJobId, op: JobOp);    // Pause | Resume | Cancel | Retry | Prioritize
+    pub fn progress_cell(&self, job: DownloadJobId) -> Option<Arc<DownloadProgressCell>>; // для SourceSpec::Growing
+}
+
+pub struct CacheManager { /* ... */ }
+impl CacheManager {
+    pub fn usage(&self) -> CacheUsage;
+    pub fn touch(&self, entry: CacheEntryId);                // дебаунс, пакетная запись last_access_at
+    pub fn enforce_quota(&self) -> Result<u64, CoreError>;   // вытесняет только pinned = 0, по LRU
+}
+```
+Машина состояний задания: `Queued → Resolving → Downloading → Verifying → Done`, побочные `Paused`, `Failed(attempts, next_attempt_at)`, `Cancelled`. Повторы — экспоненциальная задержка с джиттером, учёт `Retry-After`.
+
+### 2.5 Ключевые потоки данных
+
+**Добавление удалённого трека в медиатеку с автозагрузкой:**
+```mermaid
+sequenceDiagram
+    participant UI
+    participant Core as aether-core
+    participant DB as писатель БД
+    participant DL as DownloadManager
+    participant R as AudioResolver
+    participant Net as HTTP
+
+    UI->>Core: offline.add_remote_to_library(key)
+    Core->>DB: tx: tracks(RemoteOnly) + external_refs + download_jobs(Queued)
+    Core-->>UI: TrackId (сразу)
+    Core-->>UI: LibraryChanged
+    DL->>R: resolve(meta) → кандидаты → лучший
+    DL->>R: fetch_plan(кандидат) → свежий URL
+    DL->>Net: GET (Range с bytes_done) → файл .part, хэш blake3 на лету
+    DL-->>UI: Download(progress) ≤ 4 Гц
+    DL->>DL: Verifying: probe symphonia + размер
+    DL->>DL: атомарный rename .part → cache/audio/ab/cd/<hash>.<ext>
+    DL->>DB: tx: media_files + cache_entries(pinned=1) + tracks.availability=Offline + job Done
+    Core-->>UI: LibraryChanged + Download(Done)
+```
+
+**Холодный старт (цель ≤ 400 мс до интерактивного окна при БД на 20k треков):**
+1. Flutter показывает каркас окна (без данных) — первый кадр не ждёт ядро.
+2. `AetherCore::start`: открыть БД, PRAGMA, миграция, загрузить `playback_state` и окно очереди.
+3. UI делает `open_list(Library)` → получает `len` и запрашивает только видимые ~40 строк.
+4. После первого кадра, с задержкой ~2 с: инкрементальный скан корней, запуск `notify`, восстановление незавершённых загрузок, ленивое обновление токенов провайдеров.
+5. Аудиоустройство открывается лениво — при первом `Play`.
+
+### 2.6 Узкие места и как они устранены
+
+#### A. Утечки и рост памяти в аудиоподсистеме
+| Риск | Решение |
+|---|---|
+| Аллокации в колбэке → фрагментация, рост RSS, щелчки | Колбэк владеет только `rtrb::Consumer<f32>` и `Arc<RtShared>` (атомики). `assert_no_alloc` в debug. Все буферы декодера (`SampleBuffer`, буфер ресемплера) выделяются при открытии сессии и переиспользуются |
+| Освобождение объектов в RT-потоке | Колбэк никогда не делает drop. Сессии декодеров живут и уничтожаются на потоке декодера. Поток cpal пересоздаётся/уничтожается на управляющем потоке |
+| Незакрытые дескрипторы файлов / сессии | Одна `PlaybackSession` = один `MediaSource` + один `FormatReader` + один `Decoder` с RAII. Максимум 2 сессии одновременно (текущая + предзагруженная); третья невозможна по типу (`Option<Session>` × 2) |
+| Неограниченный буфер | Кольцо фиксированного размера (300 мс ≈ 115 КБ для 48 кГц стерео f32). Декодер ждёт, если кольцо полное — нет «декодирования всего трека в память» |
+| Перемотка/пауза зависят от размера кольца | Пауза: колбэк сам делает fade-out 5–10 мс и пишет тишину, не дожидаясь опустошения кольца. Перемотка: декодер ставит атомарный флаг `flush`, колбэк сбрасывает всё доступное (`read_chunk(n).commit_all()`) и снимает флаг; декодер пишет новые данные только после снятия флага |
+| Смена частоты между треками | Ресемплер пересоздаётся на потоке декодера при переходе; поток устройства не трогается |
+| Потеря устройства (отключили наушники) | Ошибка cpal → управляющий поток пересоздаёт поток на устройстве по умолчанию, кольцо и сессия сохраняются → `DeviceLost`/`DevicesChanged` |
+| Позиция воспроизведения | Колбэк увеличивает `AtomicU64 frames_played`; управляющий поток читает его и шлёт `Position` 4 раза в секунду. UI анимирует ползунок сам по `ms + (now - at)` |
+| Проверка | `tests/soak.rs`: 300 треков через `CaptureOutput`/`NullOutput` в ускоренном режиме; дрейф RSS ≤ 2 МБ, 0 аллокаций в колбэке, 0 underrun |
+
+#### B. Блокировка UI при загрузках, сканировании и поиске
+| Риск | Решение |
+|---|---|
+| Сетевые операции в UI-изоляте | Вся сеть — в tokio внутри ядра. Dart получает только `Future` результата и события |
+| Шторм событий прогресса через FFI | EventBus коалесцирует: прогресс загрузки по ключу задания (последнее значение) раз в 250 мс, скан — раз в 200 мс, изменения медиатеки — пачкой за 250 мс |
+| Сканер забивает диск/CPU и БД | Ограниченный пул rayon с пониженным приоритетом; ограниченный канал до писателя БД (backpressure); транзакции по 500 строк; FTS обновляется в той же транзакции |
+| Повторный скан 10k файлов | Инкрементальность: сравнение `(path, size, mtime_ns)`; переносы файлов распознаются по частичному хэшу (первые+последние 64 КБ + размер) — теги заново не читаются |
+| Битые файлы | Каждый файл разбирается под `catch_unwind` + таймаут; ошибка → запись в лог и счётчик `failed`, скан продолжается |
+| Длинные списки (50k строк) | В ядре — снимок `Vec<TrackId>` (50k × 8 Б = 400 КБ). UI знает только `len`, строит `ListView` с фиксированной высотой строки (`itemExtent`), запрашивает окна по 100 строк, держит LRU из ~10 окон. Прокрутка ползунком в любое место — O(1) |
+| Поиск «по мере набора» | Дебаунс 150 мс в UI; новый запрос прерывает предыдущий через `sqlite3_interrupt`; FTS-запрос строится из нормализованных токенов как `"tok1"* "tok2"*` с экранированием кавычек; ранжирование `bm25(track_fts, 10, 5, 2)` |
+| Обложки в памяти Flutter | Ядро заранее генерирует миниатюры 96 и 512 px на диск; UI загружает по пути с `cacheWidth`/`ResizeImage`; лимит `imageCache` ~30 МБ / 300 изображений; никаких байтов обложек через FFI |
+| Сохранение позиции | Не на каждый тик: при паузе, смене трека, каждые 10 с воспроизведения и при выходе |
+| Блокировка писателя БД долгими чтениями | WAL + отдельный пул читателей; `PRAGMA busy_timeout = 2000` |
+
+#### C. Прочие риски
+- **Подписанные URL протухают** → в БД хранится стабильный дескриптор кандидата; URL запрашивается заново (`fetch_plan`) перед каждой попыткой.
+- **Падение во время загрузки** → при старте задания в `Downloading/Verifying` → `Queued`; `.part`-файлы без задания удаляются; докачка с `bytes_done` через `Range`.
+- **Смена пути контейнера на iOS после обновления** → все пути в БД хранятся относительно `data_dir` / `cache_dir` / корня медиатеки.
+- **Паники через FFI** → `panic = "unwind"` в release (flutter_rust_bridge перехватывает панику на границе и превращает в ошибку Dart).
+- **Секреты** → токены только в `SecretStore`, никогда в SQLite и логах; client secret в бинарник не встраивается (PKCE).
+
+---
+
+## 3. Схема базы данных
+
+PRAGMA каждого соединения: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=2000`, `cache_size=-8000` (8 МБ), `temp_store=MEMORY`, `mmap_size=67108864`.
+Время — `INTEGER` (Unix-миллисекунды). Перечисления — `INTEGER` с `CHECK`. Пути — относительные.
+
+```sql
+-- migrations/0001_init.sql
+
+CREATE TABLE library_roots (
+  id            INTEGER PRIMARY KEY,
+  path          TEXT    NOT NULL UNIQUE,      -- абсолютный путь или платформенный URI (SAF / bookmark id)
+  bookmark      BLOB,                          -- macOS/iOS security-scoped bookmark
+  enabled       INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  watch         INTEGER NOT NULL DEFAULT 1 CHECK (watch IN (0,1)),
+  last_scan_at  INTEGER
+) STRICT;
+
+CREATE TABLE artworks (
+  id                INTEGER PRIMARY KEY,
+  hash              BLOB    NOT NULL UNIQUE,  -- blake3 исходных байтов: одна обложка альбома = одна запись
+  mime              TEXT    NOT NULL,
+  width             INTEGER,
+  height            INTEGER,
+  original_path     TEXT    NOT NULL,         -- относительно cache_dir
+  thumb_small_path  TEXT,                     -- 96 px
+  thumb_large_path  TEXT,                     -- 512 px
+  size_bytes        INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE artists (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT    NOT NULL,
+  name_norm   TEXT    NOT NULL UNIQUE,        -- MVP: одноимённые исполнители сливаются; разделение — через external_refs позже
+  sort_name   TEXT,
+  artwork_id  INTEGER REFERENCES artworks(id) ON DELETE SET NULL,
+  created_at  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE albums (
+  id               INTEGER PRIMARY KEY,
+  title            TEXT    NOT NULL,
+  title_norm       TEXT    NOT NULL,
+  album_artist_id  INTEGER REFERENCES artists(id) ON DELETE SET NULL,
+  year             INTEGER,
+  artwork_id       INTEGER REFERENCES artworks(id) ON DELETE SET NULL,
+  created_at       INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX ux_albums_identity ON albums(title_norm, IFNULL(album_artist_id, 0));
+
+CREATE TABLE tracks (
+  id                   INTEGER PRIMARY KEY,
+  title                TEXT    NOT NULL,
+  title_norm           TEXT    NOT NULL,
+  artist_display       TEXT    NOT NULL,      -- «A feat. B», денормализовано для отрисовки строки
+  album_id             INTEGER REFERENCES albums(id) ON DELETE SET NULL,
+  track_no             INTEGER,
+  disc_no              INTEGER,
+  year                 INTEGER,
+  genre                TEXT,
+  duration_ms          INTEGER NOT NULL DEFAULT 0,
+  isrc                 TEXT,
+  origin               INTEGER NOT NULL CHECK (origin IN (0,1,2)),            -- 0 local, 1 spotify, 2 soundcloud
+  availability         INTEGER NOT NULL CHECK (availability BETWEEN 0 AND 4), -- 0 offline, 1 remote_only, 2 downloading, 3 missing, 4 unavailable
+  in_library           INTEGER NOT NULL DEFAULT 1 CHECK (in_library IN (0,1)), -- 0 = есть только в импортированном плейлисте
+  artwork_id           INTEGER REFERENCES artworks(id) ON DELETE SET NULL,
+  replaygain_track_db  REAL,
+  replaygain_album_db  REAL,
+  play_count           INTEGER NOT NULL DEFAULT 0,
+  last_played_at       INTEGER,
+  rating               INTEGER CHECK (rating BETWEEN 0 AND 5),
+  added_at             INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+) STRICT;
+CREATE INDEX ix_tracks_album  ON tracks(album_id, disc_no, track_no);
+CREATE INDEX ix_tracks_added  ON tracks(in_library, added_at DESC);
+CREATE INDEX ix_tracks_title  ON tracks(in_library, title_norm);
+CREATE INDEX ix_tracks_avail  ON tracks(availability) WHERE availability <> 0;
+CREATE INDEX ix_tracks_isrc   ON tracks(isrc) WHERE isrc IS NOT NULL;
+
+CREATE TABLE track_artists (
+  track_id   INTEGER NOT NULL REFERENCES tracks(id)  ON DELETE CASCADE,
+  artist_id  INTEGER NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+  role       INTEGER NOT NULL DEFAULT 0 CHECK (role BETWEEN 0 AND 3),  -- 0 main, 1 featured, 2 composer, 3 remixer
+  position   INTEGER NOT NULL,
+  PRIMARY KEY (track_id, artist_id, role)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX ix_track_artists_artist ON track_artists(artist_id);
+
+-- Физический файл отделён от логического трека: у трека может быть локальный файл, скачанный файл или оба.
+CREATE TABLE media_files (
+  id             INTEGER PRIMARY KEY,
+  track_id       INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  kind           INTEGER NOT NULL CHECK (kind IN (0,1)),   -- 0 local (файл пользователя), 1 cached (скачан Aether)
+  root_id        INTEGER REFERENCES library_roots(id) ON DELETE CASCADE, -- только для kind = 0
+  path           TEXT    NOT NULL,                         -- kind 0: относительно корня; kind 1: относительно cache_dir
+  size_bytes     INTEGER NOT NULL,
+  mtime_ns       INTEGER NOT NULL,
+  partial_hash   BLOB,                                     -- первые+последние 64 КБ + размер: распознавание переносов
+  codec          TEXT    NOT NULL,
+  container      TEXT,
+  sample_rate    INTEGER,
+  channels       INTEGER,
+  bit_depth      INTEGER,
+  bitrate_kbps   INTEGER,
+  scanned_at     INTEGER NOT NULL,
+  CHECK ((kind = 0 AND root_id IS NOT NULL) OR (kind = 1 AND root_id IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX ux_media_files_path ON media_files(IFNULL(root_id, 0), path);
+CREATE INDEX ix_media_files_track       ON media_files(track_id);
+CREATE INDEX ix_media_files_hash        ON media_files(partial_hash) WHERE partial_hash IS NOT NULL;
+
+-- Связь сущностей с внешними каталогами (полиморфная, без FK; очистка триггерами).
+CREATE TABLE external_refs (
+  provider     INTEGER NOT NULL CHECK (provider IN (1,2)),     -- 1 spotify, 2 soundcloud
+  entity_kind  INTEGER NOT NULL CHECK (entity_kind BETWEEN 0 AND 3), -- 0 track, 1 album, 2 artist, 3 playlist
+  external_id  TEXT    NOT NULL,
+  entity_id    INTEGER NOT NULL,
+  url          TEXT,
+  payload      TEXT,                                             -- JSON-снимок метаданных провайдера
+  fetched_at   INTEGER NOT NULL,
+  PRIMARY KEY (provider, entity_kind, external_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX ix_external_refs_entity ON external_refs(entity_kind, entity_id);
+
+CREATE TRIGGER trg_tracks_del_refs AFTER DELETE ON tracks BEGIN
+  DELETE FROM external_refs WHERE entity_kind = 0 AND entity_id = OLD.id;
+END;
+
+CREATE TABLE playlists (
+  id           INTEGER PRIMARY KEY,
+  name         TEXT    NOT NULL,
+  kind         INTEGER NOT NULL DEFAULT 0 CHECK (kind IN (0,1,2)), -- 0 manual, 1 imported, 2 smart
+  smart_rule   TEXT,                                                 -- JSON для kind = 2
+  artwork_id   INTEGER REFERENCES artworks(id) ON DELETE SET NULL,
+  track_count  INTEGER NOT NULL DEFAULT 0,                           -- поддерживается репозиторием в той же транзакции
+  duration_ms  INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+) STRICT;
+
+CREATE TRIGGER trg_playlists_del_refs AFTER DELETE ON playlists BEGIN
+  DELETE FROM external_refs WHERE entity_kind = 3 AND entity_id = OLD.id;
+END;
+
+CREATE TABLE playlist_items (
+  id           INTEGER PRIMARY KEY,                -- идентичность элемента: один трек может стоять дважды
+  playlist_id  INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  track_id     INTEGER NOT NULL REFERENCES tracks(id)    ON DELETE CASCADE,
+  sort_key     TEXT    NOT NULL,                   -- дробный индекс: перестановка = UPDATE одной строки
+  added_at     INTEGER NOT NULL,
+  UNIQUE (playlist_id, sort_key)
+) STRICT;
+CREATE INDEX ix_playlist_items_track ON playlist_items(track_id);
+
+CREATE TABLE queue_items (
+  id           INTEGER PRIMARY KEY,
+  track_id     INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  sort_key     TEXT    NOT NULL UNIQUE,            -- исходный порядок
+  shuffle_key  TEXT,                               -- порядок при shuffle (генерируется при включении)
+  is_priority  INTEGER NOT NULL DEFAULT 0 CHECK (is_priority IN (0,1)), -- секция «Играть следующим»
+  origin_kind  INTEGER NOT NULL CHECK (origin_kind BETWEEN 0 AND 5),   -- 0 manual, 1 album, 2 playlist, 3 artist, 4 search, 5 library
+  origin_id    INTEGER
+) STRICT;
+CREATE UNIQUE INDEX ux_queue_shuffle ON queue_items(shuffle_key) WHERE shuffle_key IS NOT NULL;
+
+CREATE TABLE playback_state (
+  id               INTEGER PRIMARY KEY CHECK (id = 1),
+  current_item_id  INTEGER REFERENCES queue_items(id) ON DELETE SET NULL,
+  position_ms      INTEGER NOT NULL DEFAULT 0,
+  shuffle          INTEGER NOT NULL DEFAULT 0 CHECK (shuffle IN (0,1)),
+  repeat_mode      INTEGER NOT NULL DEFAULT 0 CHECK (repeat_mode IN (0,1,2)), -- off, all, one
+  volume           REAL    NOT NULL DEFAULT 1.0 CHECK (volume BETWEEN 0.0 AND 1.0),
+  output_device    TEXT,
+  queue_version    INTEGER NOT NULL DEFAULT 0,
+  updated_at       INTEGER NOT NULL
+) STRICT;
+INSERT INTO playback_state (id, updated_at) VALUES (1, 0);
+
+CREATE TABLE download_jobs (
+  id               INTEGER PRIMARY KEY,
+  track_id         INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  resolver         INTEGER NOT NULL,
+  candidate        TEXT    NOT NULL,              -- JSON AudioCandidate: стабильный дескриптор, без подписанных URL
+  state            INTEGER NOT NULL CHECK (state BETWEEN 0 AND 7), -- 0 queued,1 resolving,2 downloading,3 verifying,4 done,5 failed,6 paused,7 cancelled
+  priority         INTEGER NOT NULL DEFAULT 0,
+  bytes_total      INTEGER,
+  bytes_done       INTEGER NOT NULL DEFAULT 0,
+  part_path        TEXT,                          -- относительно cache_dir
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at  INTEGER,
+  last_error       TEXT,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX ux_download_active ON download_jobs(track_id) WHERE state IN (0,1,2,3,6);
+CREATE INDEX ix_download_queue         ON download_jobs(state, priority DESC, created_at);
+
+CREATE TABLE cache_entries (
+  id              INTEGER PRIMARY KEY,
+  kind            INTEGER NOT NULL CHECK (kind IN (0,1)),   -- 0 audio, 1 artwork
+  media_file_id   INTEGER REFERENCES media_files(id) ON DELETE CASCADE,
+  artwork_id      INTEGER REFERENCES artworks(id)    ON DELETE CASCADE,
+  path            TEXT    NOT NULL UNIQUE,                  -- относительно cache_dir
+  size_bytes      INTEGER NOT NULL,
+  pinned          INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)), -- 1 = трек в медиатеке, не вытесняется
+  last_access_at  INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL,
+  CHECK ((kind = 0 AND media_file_id IS NOT NULL) OR (kind = 1 AND artwork_id IS NOT NULL))
+) STRICT;
+CREATE INDEX ix_cache_lru ON cache_entries(pinned, last_access_at);
+
+CREATE TABLE play_history (
+  id          INTEGER PRIMARY KEY,
+  track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  started_at  INTEGER NOT NULL,
+  played_ms   INTEGER NOT NULL,
+  completed   INTEGER NOT NULL CHECK (completed IN (0,1))
+) STRICT;
+CREATE INDEX ix_play_history_track ON play_history(track_id, started_at DESC);
+
+CREATE TABLE settings (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Полнотекстовый поиск. rowid = tracks.id. Обновляется репозиторием в той же транзакции,
+-- что и tracks/track_artists (тексты заранее прогнаны через normalize::for_search).
+CREATE VIRTUAL TABLE track_fts USING fts5(
+  title, artists, album,
+  content = '',
+  contentless_delete = 1,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+```
+Проверить на Этапе 1 тестом: bundled-SQLite из `libsqlite3-sys` собран с FTS5 и его версия ≥ 3.43 (нужна для `contentless_delete`).
+Удалённые результаты поиска в БД **не пишутся** — только в LRU-кэш ядра в памяти; в БД они попадают при добавлении в медиатеку или при импорте плейлиста (`in_library = 0`).
+
+---
+
+## 4. Структура проекта
+
+```
+Aether/
+├── Cargo.toml                    # [workspace], общие версии в [workspace.dependencies], profile.release: lto="thin", codegen-units=1, panic="unwind"
+├── Cargo.lock
+├── rust-toolchain.toml           # stable; targets: x86_64-pc-windows-msvc (позже aarch64-apple-darwin, aarch64-apple-ios, aarch64-linux-android)
+├── .cargo/config.toml            # алиасы: cargo xtest, cargo bench-db
+├── deny.toml                     # cargo-deny: лицензии (запрет GPL для App Store), дубликаты, advisories
+├── clippy.toml
+├── README.md
+├── HANDOFF.md                    # состояние работ между сессиями/исполнителями
+├── docs/
+│   ├── ARCHITECTURE.md           # этот документ
+│   ├── PERF_BUDGET.md            # бюджеты и реальные замеры по этапам
+│   └── adr/
+│       ├── 0001-stack.md
+│       ├── 0002-threading-model.md
+│       └── 0003-spotify-metadata-only.md
+├── crates/
+│   ├── aether-domain/
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── ids.rs                # ньютайпы ID
+│   │       ├── enums.rs              # Origin, Availability, ProviderId, RepeatMode ...
+│   │       ├── track.rs              # TrackRow, TrackDetails
+│   │       ├── album.rs
+│   │       ├── artist.rs
+│   │       ├── playlist.rs
+│   │       ├── queue.rs              # QueueWindow, QueueOrigin, EnqueuePos
+│   │       ├── remote.rs             # RemoteTrack, RemoteKey, RemoteSearchPage
+│   │       ├── paging.rs             # TrackQuery, ListHandle, ListInfo
+│   │       ├── events.rs             # CoreEvent и вложенные события
+│   │       ├── error.rs              # CoreError
+│   │       ├── normalize.rs          # нормализация строк для поиска (+ юнит-тесты)
+│   │       └── fractional_index.rs   # ключи порядка (+ юнит-тесты)
+│   ├── aether-db/
+│   │   ├── Cargo.toml
+│   │   ├── migrations/
+│   │   │   └── 0001_init.sql
+│   │   ├── src/
+│   │   │   ├── lib.rs                # Db: open(path) → (DbWriter, DbReaders)
+│   │   │   ├── connection.rs         # PRAGMA, регистрация функций
+│   │   │   ├── migrate.rs            # user_version
+│   │   │   ├── writer.rs             # поток писателя, пакетные транзакции, команды WriteOp
+│   │   │   ├── readers.rs            # пул читателей, interrupt handle
+│   │   │   ├── fts.rs                # построение MATCH-запроса, экранирование
+│   │   │   └── repo/
+│   │   │       ├── mod.rs
+│   │   │       ├── tracks.rs
+│   │   │       ├── albums.rs
+│   │   │       ├── artists.rs
+│   │   │       ├── media_files.rs
+│   │   │       ├── artworks.rs
+│   │   │       ├── roots.rs
+│   │   │       ├── external_refs.rs
+│   │   │       ├── playlists.rs
+│   │   │       ├── queue.rs
+│   │   │       ├── playback_state.rs
+│   │   │       ├── downloads.rs
+│   │   │       ├── cache.rs
+│   │   │       ├── history.rs
+│   │   │       └── settings.rs
+│   │   ├── tests/
+│   │   │   ├── migrations.rs
+│   │   │   ├── fts.rs
+│   │   │   └── bulk_insert.rs
+│   │   └── benches/
+│   │       └── search.rs             # criterion: 50k синтетических треков
+│   ├── aether-audio/
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── engine.rs             # AudioEngine, управляющий поток
+│   │   │   ├── command.rs
+│   │   │   ├── event.rs
+│   │   │   ├── source.rs             # MediaSource, SourceOpener, GrowingFileSource
+│   │   │   ├── pipeline.rs           # цикл потока декодера, gapless-переход
+│   │   │   ├── session.rs            # PlaybackSession (RAII)
+│   │   │   ├── decode/
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── symphonia.rs
+│   │   │   │   └── opus.rs
+│   │   │   ├── dsp/
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── resample.rs
+│   │   │   │   ├── gain.rs           # громкость + ReplayGain
+│   │   │   │   └── fade.rs
+│   │   │   ├── output/
+│   │   │   │   ├── mod.rs            # трейт AudioOutput
+│   │   │   │   ├── cpal_out.rs
+│   │   │   │   ├── capture.rs        # для тестов
+│   │   │   │   └── device.rs         # перечисление устройств
+│   │   │   ├── ring.rs               # протокол flush поверх rtrb
+│   │   │   ├── shared.rs             # RtShared: атомики RT ↔ декодер
+│   │   │   └── stats.rs
+│   │   └── tests/
+│   │       ├── decode_fixtures.rs
+│   │       ├── gapless.rs
+│   │       ├── seek.rs
+│   │       └── soak.rs               # #[ignore], запускается явно
+│   ├── aether-library/
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── scanner.rs            # оркестрация фаз: walk → diff → probe → ingest
+│   │       ├── walk.rs               # jwalk + фильтр расширений
+│   │       ├── diff.rs               # (path,size,mtime) + распознавание переносов
+│   │       ├── probe.rs              # lofty → ScannedFile
+│   │       ├── artwork.rs            # извлечение, дедупликация, миниатюры 96/512
+│   │       ├── ingest.rs             # пачки в DbWriter
+│   │       └── watcher.rs            # notify + debounce 2 с
+│   ├── aether-providers/
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── traits.rs             # CatalogProvider, AudioResolver, ProviderAuth
+│   │       ├── registry.rs
+│   │       ├── http.rs               # общий reqwest-клиент, rate limit, Retry-After, таймауты
+│   │       ├── auth/
+│   │       │   ├── mod.rs
+│   │       │   ├── pkce.rs
+│   │       │   ├── loopback.rs       # временный HTTP-слушатель на 127.0.0.1:<порт>
+│   │       │   └── token.rs          # single-flight refresh, хранение в SecretStore
+│   │       ├── spotify/
+│   │       │   ├── mod.rs
+│   │       │   ├── api.rs
+│   │       │   ├── dto.rs
+│   │       │   └── map.rs
+│   │       ├── soundcloud/
+│   │       │   ├── mod.rs
+│   │       │   ├── api.rs
+│   │       │   ├── dto.rs
+│   │       │   ├── map.rs
+│   │       │   └── resolver.rs
+│   │       ├── local_resolver.rs     # совпадение с уже имеющимися файлами
+│   │       └── matcher.rs            # скоринг ISRC / название+исполнитель+длительность
+│   ├── aether-downloads/
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── manager.rs            # планировщик, лимит параллельности
+│   │       ├── job.rs                # машина состояний
+│   │       ├── fetch.rs              # Range-докачка, HLS-сегменты
+│   │       ├── verify.rs             # probe + размер + хэш
+│   │       ├── store.rs              # раскладка cache/audio/ab/cd/<hash>.<ext>, атомарный rename
+│   │       ├── cache.rs              # квота, LRU-вытеснение
+│   │       ├── progress.rs           # DownloadProgressCell (для SourceSpec::Growing)
+│   │       └── recovery.rs           # восстановление после падения
+│   ├── aether-core/
+│   │   ├── Cargo.toml                # features: desktop (по умолчанию), mobile
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── core.rs               # AetherCore::start / shutdown
+│   │       ├── config.rs
+│   │       ├── host.rs               # PlatformHost, SecretStore, MediaSessionBridge
+│   │       ├── desktop_host.rs       # #[cfg(feature="desktop")]: dirs + keyring + souvlaki
+│   │       ├── events.rs             # EventBus, коалесцирование, Snapshot для новых подписчиков
+│   │       ├── lists.rs              # реестр ListHandle (снимки Vec<TrackId>, TTL)
+│   │       ├── api/
+│   │       │   ├── library.rs
+│   │       │   ├── search.rs
+│   │       │   ├── playback.rs
+│   │       │   ├── queue.rs
+│   │       │   ├── playlists.rs
+│   │       │   ├── offline.rs
+│   │       │   └── auth.rs
+│   │       └── services/
+│   │           ├── playback_controller.rs  # связка очередь ↔ движок, предзагрузка следующего
+│   │           ├── queue_model.rs          # порядок, shuffle, repeat
+│   │           ├── source_opener.rs        # TrackId → SourceSpec (local / cached / growing)
+│   │           ├── scan_service.rs
+│   │           ├── download_service.rs
+│   │           ├── import_service.rs
+│   │           └── persistence.rs          # отложенное сохранение состояния
+│   ├── aether-ffi/
+│   │   ├── Cargo.toml                # crate-type = ["cdylib", "staticlib"]
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── frb_generated.rs      # генерируется
+│   │       ├── dto.rs                # domain ↔ DTO
+│   │       └── api/
+│   │           ├── mod.rs
+│   │           ├── core.rs           # start, shutdown, events(StreamSink)
+│   │           ├── library.rs
+│   │           ├── search.rs
+│   │           ├── playback.rs
+│   │           ├── queue.rs
+│   │           ├── playlists.rs
+│   │           ├── offline.rs
+│   │           ├── auth.rs
+│   │           └── host.rs           # host_* — вход для мобильных реализаций PlatformHost
+│   └── aether-cli/
+│       ├── Cargo.toml
+│       └── src/
+│           └── main.rs               # scan | search | play | download | bench — стенд без UI
+├── app/                              # Flutter
+│   ├── pubspec.yaml
+│   ├── analysis_options.yaml
+│   ├── flutter_rust_bridge.yaml      # rust_input: crates/aether-ffi/src/api, dart_output: lib/src/rust
+│   ├── rust_builder/                 # glue сборки Rust (генерируется flutter_rust_bridge)
+│   ├── lib/
+│   │   ├── main.dart
+│   │   ├── bootstrap.dart            # RustLib.init, AetherCore.start, лимиты imageCache
+│   │   ├── src/rust/                 # сгенерированные биндинги — не редактировать
+│   │   ├── core/
+│   │   │   ├── providers.dart        # Riverpod: ядро, поток событий
+│   │   │   ├── event_router.dart     # CoreEvent → нужные контроллеры
+│   │   │   ├── router.dart
+│   │   │   ├── formatting.dart
+│   │   │   └── theme/
+│   │   │       ├── app_theme.dart
+│   │   │       └── tokens.dart
+│   │   ├── data/
+│   │   │   ├── windowed_list_source.dart  # окна по 100 строк, LRU ~10 окон
+│   │   │   └── queue_source.dart
+│   │   ├── features/
+│   │   │   ├── shell/
+│   │   │   │   ├── app_shell.dart    # сайдбар + контент + плеер-бар
+│   │   │   │   └── sidebar.dart
+│   │   │   ├── library/
+│   │   │   │   ├── library_page.dart
+│   │   │   │   ├── track_list_view.dart
+│   │   │   │   ├── track_row.dart
+│   │   │   │   ├── albums_grid.dart
+│   │   │   │   ├── artists_page.dart
+│   │   │   │   └── library_controller.dart
+│   │   │   ├── player/
+│   │   │   │   ├── player_bar.dart
+│   │   │   │   ├── now_playing_page.dart
+│   │   │   │   ├── seek_bar.dart     # интерполяция позиции
+│   │   │   │   └── player_controller.dart
+│   │   │   ├── queue/
+│   │   │   │   ├── queue_panel.dart
+│   │   │   │   └── queue_controller.dart
+│   │   │   ├── search/
+│   │   │   │   ├── search_page.dart
+│   │   │   │   ├── remote_results.dart
+│   │   │   │   └── search_controller.dart   # дебаунс 150 мс
+│   │   │   ├── playlists/
+│   │   │   │   ├── playlists_page.dart
+│   │   │   │   ├── playlist_page.dart
+│   │   │   │   └── playlists_controller.dart
+│   │   │   ├── downloads/
+│   │   │   │   ├── downloads_page.dart
+│   │   │   │   └── downloads_controller.dart
+│   │   │   └── settings/
+│   │   │       ├── settings_page.dart
+│   │   │       ├── roots_section.dart
+│   │   │       ├── accounts_section.dart
+│   │   │       ├── audio_section.dart
+│   │   │       └── cache_section.dart
+│   │   └── shared/widgets/
+│   │       ├── artwork.dart          # Image.file + cacheWidth
+│   │       ├── context_menu.dart
+│   │       └── empty_state.dart
+│   ├── test/
+│   ├── windows/
+│   ├── macos/
+│   ├── ios/
+│   └── android/
+├── tools/
+│   ├── gen-bindings.ps1              # flutter_rust_bridge_codegen generate
+│   ├── make-fixtures.ps1             # генерирует короткие тестовые файлы всех форматов (ffmpeg)
+│   ├── bench-startup.ps1             # замер холодного старта и RSS
+│   └── synth-library.ps1             # БД на N синтетических треков
+└── fixtures/
+    └── README.md                     # как сгенерировать; сами аудиофайлы в git не хранятся
+```
+
+---
+
+## 5. Roadmap MVP (6 этапов)
+
+Каждый этап — самостоятельный пакет задач для отдельной модели. Шаблон передачи:
+> **Контекст:** приложить `docs/ARCHITECTURE.md` (разделы 2.4, 2.6, 3 + раздел этапа), `HANDOFF.md`.
+> **Нельзя:** менять сигнатуры из раздела 2.4 без ADR; добавлять зависимости вне списка 1.4–1.5 без обоснования; оставлять `unwrap()` на границах (файлы, сеть, FFI, БД).
+> **Готово, когда:** все команды DoD выполнены с кодом 0, цифры записаны в `docs/PERF_BUDGET.md`, обновлён `HANDOFF.md`.
+> Общие команды для всех этапов: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+
+### Этап 1 — Фундамент: workspace, домен, БД, спайк UI
+- Workspace, `rust-toolchain.toml`, `deny.toml`, закрепление версий.
+- `aether-domain` полностью (ID, перечисления, DTO, ошибки, `normalize`, `fractional_index` с юнит-тестами).
+- `aether-db`: миграция 0001, PRAGMA, поток писателя с пакетными транзакциями, пул читателей, все репозитории, FTS-построитель запросов с прерыванием.
+- `aether-cli bench-db`: генерация 50k синтетических треков, замеры.
+- **Спайк 1b (параллельно):** Flutter + flutter_rust_bridge, окно со списком 50k строк из Rust через `ListHandle` → замер idle RSS и времени до первого кадра на Windows.
+- **DoD:** тесты миграции и FTS зелёные; проверены FTS5 и версия SQLite ≥ 3.43; вставка 50k ≤ 5 с; префиксный поиск p95 ≤ 10 мс; цифры спайка записаны. Решение «Flutter остаётся» фиксируется в ADR 0001.
+
+### Этап 2 — Медиатека: сканер, теги, обложки, наблюдение
+- `aether-library`: walk → diff → probe → ingest, переносы по частичному хэшу, обложки с дедупликацией и миниатюрами, watcher.
+- `aether-cli scan <dir>` с прогрессом.
+- **DoD:** скан набора на 10k файлов завершается, битые файлы не останавливают скан; повторный скан без изменений ≤ 1,5 с; отмена ≤ 200 мс; пиковый RSS ядра во время скана записан и ≤ бюджета (предварительно 60 МБ); дубли обложек альбома → одна запись в `artworks`.
+
+### Этап 3 — Аудиодвижок
+- `aether-audio` полностью: symphonia + Opus, cpal, rubato, кольцо с протоколом flush, gapless, предзагрузка, громкость/ReplayGain, fade, смена/потеря устройства, `CaptureOutput`.
+- `aether-cli play <file...>` (с клавишами пауза/перемотка/следующий).
+- **DoD:** все форматы из fixtures декодируются; gapless-тест: рендер разрезанной синусоиды через `CaptureOutput` без разрыва (скачок между соседними сэмплами ниже порога); точность перемотки ±50 мс; `assert_no_alloc` не срабатывает; soak-тест 300 треков — дрейф RSS ≤ 2 МБ, 0 underrun; ручная проверка отключения наушников на реальном устройстве.
+
+### Этап 4 — Ядро и UI MVP (локальный плеер)
+- `aether-core`: фасад, EventBus с коалесцированием, реестр `ListHandle`, очередь (shuffle/repeat/«играть следующим»), playback controller с предзагрузкой, плейлисты, сохранение состояния, `desktop_host` (SMTC через souvlaki).
+- `aether-ffi` + генерация биндингов.
+- Flutter: оболочка, медиатека (треки/альбомы/исполнители), плеер-бар, экран «Сейчас играет», панель очереди, плейлисты (drag-and-drop), поиск по медиатеке, настройки корней.
+- **DoD:** холодный старт до интерактивного окна на БД 20k треков ≤ 400 мс; прокрутка 50k строк без пропуска кадров (Flutter DevTools, profile-сборка); очередь и позиция восстанавливаются после перезапуска; медиаклавиши и SMTC работают; idle RSS всего процесса записан и ≤ бюджета из спайка.
+
+### Этап 5 — Онлайн-каталоги
+- `aether-providers`: общий HTTP-клиент, OAuth PKCE + loopback, Spotify (поиск, треки, импорт плейлистов как метаданных), SoundCloud (поиск, резолвер аудио), local resolver, matcher.
+- Ядро: `SearchApi::remote`, `AuthApi`, `PlaylistApi::import`, LRU удалённых результатов.
+- Flutter: вкладки удалённых результатов в поиске, раздел «Аккаунты», импорт по ссылке, ручное подтверждение совпадений `NeedsMatch`.
+- **DoD:** тесты на `wiremock` (поиск, пагинация, 401 → refresh, 429 → Retry-After); токены только в Credential Manager (проверка: в SQLite и логах их нет); отмена удалённого поиска при новом вводе; ручная проверка входа в оба сервиса с реальными ключами.
+
+### Этап 6 — Офлайн, загрузки, кэш, упаковка
+- `aether-downloads`: менеджер, машина состояний, Range-докачка, HLS, проверка, атомарная публикация, квота/LRU, восстановление после падения.
+- Ядро: `OfflineApi`, воспроизведение из `.part` через `SourceSpec::Growing`, офлайн-режим по `network_state`.
+- Flutter: кнопка «В медиатеку» на удалённых треках, экран загрузок, индикаторы доступности в строках, раздел кэша в настройках.
+- Упаковка Windows (MSIX или Inno Setup), сбор логов, регрессионные замеры производительности.
+- **DoD:** убийство процесса во время загрузки → после перезапуска докачка с места остановки; лимит кэша соблюдается, закреплённые (в медиатеке) файлы не вытесняются; с отключённой сетью воспроизводится вся офлайн-медиатека; UI не теряет кадры при 3 параллельных загрузках и идущем скане.
+
+```mermaid
+flowchart LR
+    S1["1. Домен + БД + спайк UI"] --> S2["2. Медиатека"]
+    S1 --> S3["3. Аудиодвижок"]
+    S2 --> S4["4. Ядро + UI MVP"]
+    S3 --> S4
+    S4 --> S5["5. Онлайн-каталоги"]
+    S5 --> S6["6. Офлайн и загрузки"]
+```
+Этапы 2 и 3 независимы и могут идти параллельно у разных исполнителей.
+
+---
+
+## 6. Открытые вопросы и недостающие входные данные
+
+| Что | Почему важно | Как закрыть |
+|---|---|---|
+| Ключи Spotify Developer и текущие ограничения Development Mode | Лимиты пользователей/запросов и правила для redirect URI (loopback-адрес `127.0.0.1`) меняются | Проверить актуальную документацию и условия перед Этапом 5 |
+| Доступ к SoundCloud API и поддержка PKCE без client secret | Если провайдер требует секрет — нужен минимальный бэкенд для обмена токена (в клиент секрет не встраивается) | Проверить при регистрации приложения; при необходимости ADR «token exchange backend» |
+| Какие потоки SoundCloud отдаёт API для конкретных треков | Зашифрованные HLS-потоки не обрабатываются; трек помечается `Unavailable` для офлайна | Выяснить на реальных ответах API в Этапе 5 |
+| Реальный idle RSS Flutter на Windows | Определяет бюджет памяти и окончательность выбора UI | Спайк 1b |
+| Поддержка Opus в symphonia | Нужен ли `libopus` и как он собирается под все 4 платформы | Проверить на Этапе 3 |
