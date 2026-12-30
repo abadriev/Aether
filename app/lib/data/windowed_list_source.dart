@@ -2,65 +2,105 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
-import '../src/rust/api/spike.dart';
+import '../src/rust/api/core_api.dart';
 
-/// Windowed LRU row source backed by a Rust `ListHandle`.
-/// Fetches 100-row pages on demand and retains at most 10 pages (~1,000 rows) in RAM.
+/// Windowed virtual list over a Rust `ListHandle` (Architecture 2.6B):
+/// fetches 100-row windows on demand and retains an LRU cache of 10 windows (~1000 rows).
 class WindowedListSource extends ChangeNotifier {
-  WindowedListSource({
-    required this.handle,
-    required this.length,
-    this.windowSize = 100,
-    this.maxCachedWindows = 10,
-  });
+  static const int windowSize = 100;
+  static const int maxCachedWindows = 10;
 
-  final BigInt handle;
-  final int length;
-  final int windowSize;
-  final int maxCachedWindows;
-
-  final LinkedHashMap<int, List<SpikeTrackRow>> _cache = LinkedHashMap();
-  final Set<int> _inFlight = {};
+  BigInt? _handle;
+  int _length = 0;
+  final LinkedHashMap<int, List<FfiTrackRow>> _cache = LinkedHashMap();
+  final Set<int> _inFlight = <int>{};
   bool _disposed = false;
 
-  SpikeTrackRow? rowAt(int index) {
-    if (index < 0 || index >= length) return null;
-    final page = index ~/ windowSize;
-    final cached = _cache.remove(page);
-    if (cached != null) {
-      // Refresh LRU recency.
-      _cache[page] = cached;
-      final offset = index - page * windowSize;
-      return offset < cached.length ? cached[offset] : null;
+  BigInt? get handle => _handle;
+  int get length => _length;
+
+  Future<void> open({
+    required int scopeKind,
+    int? scopeId,
+    required int sort,
+    String? filter,
+  }) async {
+    final oldHandle = _handle;
+    _cache.clear();
+    _inFlight.clear();
+
+    final info = await openTrackList(
+      scopeKind: scopeKind,
+      scopeId: scopeId,
+      sort: sort,
+      filter: filter,
+    );
+    if (_disposed) {
+      closeTrackList(handle: info.handle);
+      return;
     }
-    _requestPage(page);
+
+    _handle = info.handle;
+    _length = info.len;
+    if (oldHandle != null) {
+      closeTrackList(handle: oldHandle);
+    }
+    if (_length > 0) {
+      await _loadWindow(0);
+    }
+    notifyListeners();
+  }
+
+  FfiTrackRow? rowAt(int index) {
+    if (index < 0 || index >= _length) return null;
+    final win = index ~/ windowSize;
+    final cached = _cache.remove(win);
+    if (cached != null) {
+      _cache[win] = cached; // LRU touch
+      final localIdx = index - win * windowSize;
+      return localIdx < cached.length ? cached[localIdx] : null;
+    }
+    _scheduleLoad(win);
     return null;
   }
 
-  void _requestPage(int page) {
-    if (_disposed || _inFlight.contains(page)) return;
-    _inFlight.add(page);
-    final start = page * windowSize;
-    fetchSpikeRows(handle: handle, start: start, count: windowSize)
-        .then((rows) {
-          _inFlight.remove(page);
-          if (_disposed) return;
-          _cache[page] = rows;
-          while (_cache.length > maxCachedWindows) {
-            _cache.remove(_cache.keys.first);
-          }
-          notifyListeners();
-        })
-        .catchError((Object _) {
-          _inFlight.remove(page);
-        });
+  void _scheduleLoad(int win) {
+    if (_handle == null || _inFlight.contains(win)) return;
+    _loadWindow(win);
+  }
+
+  Future<void> _loadWindow(int win) async {
+    final h = _handle;
+    if (h == null || _inFlight.contains(win)) return;
+    _inFlight.add(win);
+    try {
+      final rows = await fetchTrackRows(
+        handle: h,
+        start: win * windowSize,
+        count: windowSize,
+      );
+      if (_disposed || _handle != h) return;
+      _cache[win] = rows;
+      while (_cache.length > maxCachedWindows) {
+        _cache.remove(_cache.keys.first);
+      }
+      notifyListeners();
+    } catch (_) {
+      // Ignored on stale handle transition.
+    } finally {
+      _inFlight.remove(win);
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    final h = _handle;
+    _handle = null;
     _cache.clear();
-    _inFlight.clear();
+    if (h != null) {
+      closeTrackList(handle: h);
+    }
     super.dispose();
   }
 }

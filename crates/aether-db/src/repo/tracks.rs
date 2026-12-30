@@ -451,6 +451,47 @@ pub fn search_local(conn: &Connection, text: &str, limit: u16) -> DbResult<Local
     })
 }
 
+pub fn increment_play_count(conn: &Connection, id: TrackId, now_ms: i64) -> DbResult<()> {
+    conn.execute(
+        "UPDATE tracks SET play_count = play_count + 1, last_played_at = ?1 WHERE id = ?2",
+        params![now_ms, id.0],
+    )?;
+    Ok(())
+}
+
+/// Removes local media files belonging to `root_id` and cleans up tracks left with no files.
+pub fn remove_root_media(conn: &Connection, root_id: aether_domain::RootId) -> DbResult<u64> {
+    let affected_tracks: Vec<i64> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT track_id FROM media_files WHERE kind = 0 AND root_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![root_id.0], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out
+    };
+    conn.execute(
+        "DELETE FROM media_files WHERE kind = 0 AND root_id = ?1",
+        params![root_id.0],
+    )?;
+    let mut removed_tracks = 0u64;
+    for tid in affected_tracks {
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media_files WHERE track_id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            conn.execute("DELETE FROM track_fts WHERE rowid = ?1", params![tid])?;
+            conn.execute("DELETE FROM tracks WHERE id = ?1", params![tid])?;
+            removed_tracks += 1;
+        }
+    }
+    Ok(removed_tracks)
+}
+
 pub(crate) fn row_to_track_row(r: &Row<'_>) -> rusqlite::Result<TrackRow> {
     let origin_raw: i64 = r.get(5)?;
     let avail_raw: i64 = r.get(6)?;

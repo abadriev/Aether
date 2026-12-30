@@ -114,6 +114,105 @@ pub fn len(conn: &Connection) -> DbResult<u32> {
     Ok(n as u32)
 }
 
+/// Inserts tracks immediately after `after_item_id` (or at the head if `None`).
+pub fn insert_after(
+    conn: &Connection,
+    after_item_id: Option<QueueItemId>,
+    track_ids: &[TrackId],
+    is_priority: bool,
+    origin: QueueOrigin,
+) -> DbResult<Vec<QueueItemId>> {
+    if track_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut prev_key, next_key): (Option<String>, Option<String>) = if let Some(after_id) =
+        after_item_id
+    {
+        let anchor_key: Option<String> = conn
+            .query_row(
+                "SELECT sort_key FROM queue_items WHERE id = ?1",
+                params![after_id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ak) = anchor_key {
+            let next: Option<String> = conn
+                .query_row(
+                    "SELECT sort_key FROM queue_items WHERE sort_key > ?1 ORDER BY sort_key ASC LIMIT 1",
+                    params![ak],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            (Some(ak), next)
+        } else {
+            let first: Option<String> = conn
+                .query_row(
+                    "SELECT sort_key FROM queue_items ORDER BY sort_key ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            (None, first)
+        }
+    } else {
+        let first: Option<String> = conn
+            .query_row(
+                "SELECT sort_key FROM queue_items ORDER BY sort_key ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        (None, first)
+    };
+
+    let mut ids = Vec::with_capacity(track_ids.len());
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO queue_items (track_id, sort_key, is_priority, origin_kind, origin_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for &tid in track_ids {
+        let key = fractional_index::between(prev_key.as_deref(), next_key.as_deref());
+        stmt.execute(params![
+            tid.0,
+            key,
+            i64::from(is_priority),
+            origin.kind.as_i64(),
+            origin.id,
+        ])?;
+        ids.push(QueueItemId(conn.last_insert_rowid()));
+        prev_key = Some(key);
+    }
+    Ok(ids)
+}
+
+/// Returns the ordered `(QueueItemId, TrackId)` pairs of the entire queue.
+pub fn list_entries(conn: &Connection, shuffled: bool) -> DbResult<Vec<(QueueItemId, TrackId)>> {
+    let order = if shuffled {
+        "COALESCE(shuffle_key, sort_key) ASC"
+    } else {
+        "sort_key ASC"
+    };
+    let sql = format!("SELECT id, track_id FROM queue_items ORDER BY {order}");
+    let mut stmt = conn.prepare(&sql).map_err(map_rusqlite_err)?;
+    let iter = stmt
+        .query_map([], |r| Ok((QueueItemId(r.get(0)?), TrackId(r.get(1)?))))
+        .map_err(map_rusqlite_err)?;
+    let mut out = Vec::new();
+    for r in iter {
+        out.push(r.map_err(map_rusqlite_err)?);
+    }
+    Ok(out)
+}
+
+/// Persists shuffle keys for all queue items (`None` clears shuffle_key).
+pub fn set_shuffle_keys(conn: &Connection, keys: &[(QueueItemId, Option<String>)]) -> DbResult<()> {
+    let mut stmt = conn.prepare_cached("UPDATE queue_items SET shuffle_key = ?1 WHERE id = ?2")?;
+    for (id, key) in keys {
+        stmt.execute(params![key.as_deref(), id.0])?;
+    }
+    Ok(())
+}
+
 pub fn window(
     conn: &Connection,
     shuffled: bool,

@@ -1,6 +1,7 @@
 param(
     [string]$ExePath = (Join-Path $PSScriptRoot "..\app\build\windows\x64\runner\Release\aether_app.exe"),
-    [int]$SettleSeconds = 4
+    [int]$SettleSeconds = 4,
+    [string]$DbPath = ""
 )
 $ErrorActionPreference = "Stop"
 if (-not (Test-Path $ExePath)) {
@@ -8,7 +9,11 @@ if (-not (Test-Path $ExePath)) {
 }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$proc = Start-Process -FilePath $ExePath -PassThru
+if ($DbPath -ne "") {
+    $proc = Start-Process -FilePath $ExePath -ArgumentList "--db=$DbPath" -PassThru
+} else {
+    $proc = Start-Process -FilePath $ExePath -PassThru
+}
 $windowReadyMs = $null
 while ($sw.Elapsed.TotalSeconds -lt 15) {
     $proc.Refresh()

@@ -76,6 +76,43 @@ pub fn delete_preset(conn: &Connection, id: PresetId) -> DbResult<bool> {
     Ok(changed > 0)
 }
 
+pub fn get_preset(conn: &Connection, id: PresetId) -> DbResult<Option<PresetRow>> {
+    let row = conn
+        .query_row(
+            "SELECT id, name, builtin, params FROM sound_presets WHERE id = ?1",
+            params![id.0],
+            |r| {
+                Ok((
+                    PresetId(r.get(0)?),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((id, name, builtin, json)) => {
+            let params: FxParams = serde_json::from_str(&json)?;
+            Ok(Some(PresetRow {
+                id,
+                name,
+                builtin,
+                params,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn delete_track_sound(conn: &Connection, track_id: TrackId) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM track_sound WHERE track_id = ?1",
+        params![track_id.0],
+    )?;
+    Ok(())
+}
+
 pub fn upsert_track_sound(conn: &Connection, rec: &TrackSoundRecord) -> DbResult<()> {
     let fx_json = rec
         .fx_override

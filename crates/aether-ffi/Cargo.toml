@@ -10,7 +10,7 @@ rust-version.workspace = true
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-aether-db.workspace = true
+aether-core.workspace = true
 aether-domain.workspace = true
 flutter_rust_bridge = "=2.13.0"
 parking_lot.workspace = true

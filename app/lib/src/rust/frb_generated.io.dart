@@ -3,7 +3,7 @@
 
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
-import 'api/spike.dart';
+import 'api/core_api.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -22,31 +22,277 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   });
 
   @protected
+  AnyhowException dco_decode_AnyhowException(dynamic raw);
+
+  @protected
+  RustStreamSink<FfiCoreEvent> dco_decode_StreamSink_ffi_core_event_Sse(
+    dynamic raw,
+  );
+
+  @protected
   String dco_decode_String(dynamic raw);
 
   @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  double dco_decode_box_autoadd_f_32(dynamic raw);
+
+  @protected
+  FfiCompressorParams dco_decode_box_autoadd_ffi_compressor_params(dynamic raw);
+
+  @protected
+  FfiCoreSnapshot dco_decode_box_autoadd_ffi_core_snapshot(dynamic raw);
+
+  @protected
+  FfiDelayParams dco_decode_box_autoadd_ffi_delay_params(dynamic raw);
+
+  @protected
+  FfiEqParams dco_decode_box_autoadd_ffi_eq_params(dynamic raw);
+
+  @protected
+  FfiFxParams dco_decode_box_autoadd_ffi_fx_params(dynamic raw);
+
+  @protected
+  FfiPlaybackSnapshot dco_decode_box_autoadd_ffi_playback_snapshot(dynamic raw);
+
+  @protected
+  FfiReverbParams dco_decode_box_autoadd_ffi_reverb_params(dynamic raw);
+
+  @protected
+  FfiScanProgress dco_decode_box_autoadd_ffi_scan_progress(dynamic raw);
+
+  @protected
+  FfiSoundState dco_decode_box_autoadd_ffi_sound_state(dynamic raw);
+
+  @protected
+  FfiTrackRow dco_decode_box_autoadd_ffi_track_row(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_i_32(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_16(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_8(dynamic raw);
+
+  @protected
+  double dco_decode_f_32(dynamic raw);
+
+  @protected
   double dco_decode_f_64(dynamic raw);
+
+  @protected
+  FfiAlbumPage dco_decode_ffi_album_page(dynamic raw);
+
+  @protected
+  FfiAlbumRow dco_decode_ffi_album_row(dynamic raw);
+
+  @protected
+  FfiArtistPage dco_decode_ffi_artist_page(dynamic raw);
+
+  @protected
+  FfiArtistRow dco_decode_ffi_artist_row(dynamic raw);
+
+  @protected
+  FfiCompressorParams dco_decode_ffi_compressor_params(dynamic raw);
+
+  @protected
+  FfiCoreEvent dco_decode_ffi_core_event(dynamic raw);
+
+  @protected
+  FfiCoreSnapshot dco_decode_ffi_core_snapshot(dynamic raw);
+
+  @protected
+  FfiCoreStartInfo dco_decode_ffi_core_start_info(dynamic raw);
+
+  @protected
+  FfiDelayParams dco_decode_ffi_delay_params(dynamic raw);
+
+  @protected
+  FfiDspParams dco_decode_ffi_dsp_params(dynamic raw);
+
+  @protected
+  FfiEqBand dco_decode_ffi_eq_band(dynamic raw);
+
+  @protected
+  FfiEqParams dco_decode_ffi_eq_params(dynamic raw);
+
+  @protected
+  FfiFxParams dco_decode_ffi_fx_params(dynamic raw);
+
+  @protected
+  FfiLibraryRoot dco_decode_ffi_library_root(dynamic raw);
+
+  @protected
+  FfiListInfo dco_decode_ffi_list_info(dynamic raw);
+
+  @protected
+  FfiLocalSearchResult dco_decode_ffi_local_search_result(dynamic raw);
+
+  @protected
+  FfiMediaFileInfo dco_decode_ffi_media_file_info(dynamic raw);
+
+  @protected
+  FfiOutputDevice dco_decode_ffi_output_device(dynamic raw);
+
+  @protected
+  FfiPlaybackSnapshot dco_decode_ffi_playback_snapshot(dynamic raw);
+
+  @protected
+  FfiPlaylistItemRow dco_decode_ffi_playlist_item_row(dynamic raw);
+
+  @protected
+  FfiPlaylistRow dco_decode_ffi_playlist_row(dynamic raw);
+
+  @protected
+  FfiPresetRow dco_decode_ffi_preset_row(dynamic raw);
+
+  @protected
+  FfiQueueItemRow dco_decode_ffi_queue_item_row(dynamic raw);
+
+  @protected
+  FfiQueueWindow dco_decode_ffi_queue_window(dynamic raw);
+
+  @protected
+  FfiReverbParams dco_decode_ffi_reverb_params(dynamic raw);
+
+  @protected
+  FfiScanProgress dco_decode_ffi_scan_progress(dynamic raw);
+
+  @protected
+  FfiSoundState dco_decode_ffi_sound_state(dynamic raw);
+
+  @protected
+  FfiStereoParams dco_decode_ffi_stereo_params(dynamic raw);
+
+  @protected
+  FfiTrackDetails dco_decode_ffi_track_details(dynamic raw);
+
+  @protected
+  FfiTrackRow dco_decode_ffi_track_row(dynamic raw);
+
+  @protected
+  FfiWaveformPeak dco_decode_ffi_waveform_peak(dynamic raw);
+
+  @protected
+  int dco_decode_i_16(dynamic raw);
+
+  @protected
+  int dco_decode_i_32(dynamic raw);
 
   @protected
   PlatformInt64 dco_decode_i_64(dynamic raw);
 
   @protected
-  Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
+  int dco_decode_i_8(dynamic raw);
 
   @protected
-  List<SpikeTrackRow> dco_decode_list_spike_track_row(dynamic raw);
+  List<FfiAlbumRow> dco_decode_list_ffi_album_row(dynamic raw);
+
+  @protected
+  List<FfiArtistRow> dco_decode_list_ffi_artist_row(dynamic raw);
+
+  @protected
+  List<FfiEqBand> dco_decode_list_ffi_eq_band(dynamic raw);
+
+  @protected
+  List<FfiLibraryRoot> dco_decode_list_ffi_library_root(dynamic raw);
+
+  @protected
+  List<FfiMediaFileInfo> dco_decode_list_ffi_media_file_info(dynamic raw);
+
+  @protected
+  List<FfiOutputDevice> dco_decode_list_ffi_output_device(dynamic raw);
+
+  @protected
+  List<FfiPlaylistItemRow> dco_decode_list_ffi_playlist_item_row(dynamic raw);
+
+  @protected
+  List<FfiPlaylistRow> dco_decode_list_ffi_playlist_row(dynamic raw);
+
+  @protected
+  List<FfiPresetRow> dco_decode_list_ffi_preset_row(dynamic raw);
+
+  @protected
+  List<FfiQueueItemRow> dco_decode_list_ffi_queue_item_row(dynamic raw);
+
+  @protected
+  List<FfiTrackRow> dco_decode_list_ffi_track_row(dynamic raw);
+
+  @protected
+  List<FfiWaveformPeak> dco_decode_list_ffi_waveform_peak(dynamic raw);
+
+  @protected
+  Int64List dco_decode_list_prim_i_64_strict(dynamic raw);
+
+  @protected
+  Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
-  SpikeListInfo dco_decode_spike_list_info(dynamic raw);
+  double? dco_decode_opt_box_autoadd_f_32(dynamic raw);
 
   @protected
-  SpikeTrackRow dco_decode_spike_track_row(dynamic raw);
+  FfiCompressorParams? dco_decode_opt_box_autoadd_ffi_compressor_params(
+    dynamic raw,
+  );
+
+  @protected
+  FfiCoreSnapshot? dco_decode_opt_box_autoadd_ffi_core_snapshot(dynamic raw);
+
+  @protected
+  FfiDelayParams? dco_decode_opt_box_autoadd_ffi_delay_params(dynamic raw);
+
+  @protected
+  FfiEqParams? dco_decode_opt_box_autoadd_ffi_eq_params(dynamic raw);
+
+  @protected
+  FfiPlaybackSnapshot? dco_decode_opt_box_autoadd_ffi_playback_snapshot(
+    dynamic raw,
+  );
+
+  @protected
+  FfiReverbParams? dco_decode_opt_box_autoadd_ffi_reverb_params(dynamic raw);
+
+  @protected
+  FfiScanProgress? dco_decode_opt_box_autoadd_ffi_scan_progress(dynamic raw);
+
+  @protected
+  FfiSoundState? dco_decode_opt_box_autoadd_ffi_sound_state(dynamic raw);
+
+  @protected
+  FfiTrackRow? dco_decode_opt_box_autoadd_ffi_track_row(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
+
+  @protected
+  PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_8(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -64,33 +310,337 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void dco_decode_unit(dynamic raw);
 
   @protected
+  AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
+
+  @protected
+  RustStreamSink<FfiCoreEvent> sse_decode_StreamSink_ffi_core_event_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   String sse_decode_String(SseDeserializer deserializer);
 
   @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  double sse_decode_box_autoadd_f_32(SseDeserializer deserializer);
+
+  @protected
+  FfiCompressorParams sse_decode_box_autoadd_ffi_compressor_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiCoreSnapshot sse_decode_box_autoadd_ffi_core_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiDelayParams sse_decode_box_autoadd_ffi_delay_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiEqParams sse_decode_box_autoadd_ffi_eq_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiFxParams sse_decode_box_autoadd_ffi_fx_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiPlaybackSnapshot sse_decode_box_autoadd_ffi_playback_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiReverbParams sse_decode_box_autoadd_ffi_reverb_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiScanProgress sse_decode_box_autoadd_ffi_scan_progress(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiSoundState sse_decode_box_autoadd_ffi_sound_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiTrackRow sse_decode_box_autoadd_ffi_track_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_8(SseDeserializer deserializer);
+
+  @protected
+  double sse_decode_f_32(SseDeserializer deserializer);
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
+
+  @protected
+  FfiAlbumPage sse_decode_ffi_album_page(SseDeserializer deserializer);
+
+  @protected
+  FfiAlbumRow sse_decode_ffi_album_row(SseDeserializer deserializer);
+
+  @protected
+  FfiArtistPage sse_decode_ffi_artist_page(SseDeserializer deserializer);
+
+  @protected
+  FfiArtistRow sse_decode_ffi_artist_row(SseDeserializer deserializer);
+
+  @protected
+  FfiCompressorParams sse_decode_ffi_compressor_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiCoreEvent sse_decode_ffi_core_event(SseDeserializer deserializer);
+
+  @protected
+  FfiCoreSnapshot sse_decode_ffi_core_snapshot(SseDeserializer deserializer);
+
+  @protected
+  FfiCoreStartInfo sse_decode_ffi_core_start_info(SseDeserializer deserializer);
+
+  @protected
+  FfiDelayParams sse_decode_ffi_delay_params(SseDeserializer deserializer);
+
+  @protected
+  FfiDspParams sse_decode_ffi_dsp_params(SseDeserializer deserializer);
+
+  @protected
+  FfiEqBand sse_decode_ffi_eq_band(SseDeserializer deserializer);
+
+  @protected
+  FfiEqParams sse_decode_ffi_eq_params(SseDeserializer deserializer);
+
+  @protected
+  FfiFxParams sse_decode_ffi_fx_params(SseDeserializer deserializer);
+
+  @protected
+  FfiLibraryRoot sse_decode_ffi_library_root(SseDeserializer deserializer);
+
+  @protected
+  FfiListInfo sse_decode_ffi_list_info(SseDeserializer deserializer);
+
+  @protected
+  FfiLocalSearchResult sse_decode_ffi_local_search_result(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiMediaFileInfo sse_decode_ffi_media_file_info(SseDeserializer deserializer);
+
+  @protected
+  FfiOutputDevice sse_decode_ffi_output_device(SseDeserializer deserializer);
+
+  @protected
+  FfiPlaybackSnapshot sse_decode_ffi_playback_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiPlaylistItemRow sse_decode_ffi_playlist_item_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiPlaylistRow sse_decode_ffi_playlist_row(SseDeserializer deserializer);
+
+  @protected
+  FfiPresetRow sse_decode_ffi_preset_row(SseDeserializer deserializer);
+
+  @protected
+  FfiQueueItemRow sse_decode_ffi_queue_item_row(SseDeserializer deserializer);
+
+  @protected
+  FfiQueueWindow sse_decode_ffi_queue_window(SseDeserializer deserializer);
+
+  @protected
+  FfiReverbParams sse_decode_ffi_reverb_params(SseDeserializer deserializer);
+
+  @protected
+  FfiScanProgress sse_decode_ffi_scan_progress(SseDeserializer deserializer);
+
+  @protected
+  FfiSoundState sse_decode_ffi_sound_state(SseDeserializer deserializer);
+
+  @protected
+  FfiStereoParams sse_decode_ffi_stereo_params(SseDeserializer deserializer);
+
+  @protected
+  FfiTrackDetails sse_decode_ffi_track_details(SseDeserializer deserializer);
+
+  @protected
+  FfiTrackRow sse_decode_ffi_track_row(SseDeserializer deserializer);
+
+  @protected
+  FfiWaveformPeak sse_decode_ffi_waveform_peak(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_i_16(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
 
   @protected
-  Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+  int sse_decode_i_8(SseDeserializer deserializer);
 
   @protected
-  List<SpikeTrackRow> sse_decode_list_spike_track_row(
+  List<FfiAlbumRow> sse_decode_list_ffi_album_row(SseDeserializer deserializer);
+
+  @protected
+  List<FfiArtistRow> sse_decode_list_ffi_artist_row(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<FfiEqBand> sse_decode_list_ffi_eq_band(SseDeserializer deserializer);
+
+  @protected
+  List<FfiLibraryRoot> sse_decode_list_ffi_library_root(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiMediaFileInfo> sse_decode_list_ffi_media_file_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiOutputDevice> sse_decode_list_ffi_output_device(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiPlaylistItemRow> sse_decode_list_ffi_playlist_item_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiPlaylistRow> sse_decode_list_ffi_playlist_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiPresetRow> sse_decode_list_ffi_preset_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiQueueItemRow> sse_decode_list_ffi_queue_item_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiTrackRow> sse_decode_list_ffi_track_row(SseDeserializer deserializer);
+
+  @protected
+  List<FfiWaveformPeak> sse_decode_list_ffi_waveform_peak(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  Int64List sse_decode_list_prim_i_64_strict(SseDeserializer deserializer);
+
+  @protected
+  Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
-  SpikeListInfo sse_decode_spike_list_info(SseDeserializer deserializer);
+  double? sse_decode_opt_box_autoadd_f_32(SseDeserializer deserializer);
 
   @protected
-  SpikeTrackRow sse_decode_spike_track_row(SseDeserializer deserializer);
+  FfiCompressorParams? sse_decode_opt_box_autoadd_ffi_compressor_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiCoreSnapshot? sse_decode_opt_box_autoadd_ffi_core_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiDelayParams? sse_decode_opt_box_autoadd_ffi_delay_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiEqParams? sse_decode_opt_box_autoadd_ffi_eq_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiPlaybackSnapshot? sse_decode_opt_box_autoadd_ffi_playback_snapshot(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiReverbParams? sse_decode_opt_box_autoadd_ffi_reverb_params(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiScanProgress? sse_decode_opt_box_autoadd_ffi_scan_progress(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiSoundState? sse_decode_opt_box_autoadd_ffi_sound_state(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  FfiTrackRow? sse_decode_opt_box_autoadd_ffi_track_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_8(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -108,7 +658,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_decode_unit(SseDeserializer deserializer);
 
   @protected
-  int sse_decode_i_32(SseDeserializer deserializer);
+  void sse_encode_AnyhowException(
+    AnyhowException self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_ffi_core_event_Sse(
+    RustStreamSink<FfiCoreEvent> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_String(String self, SseSerializer serializer);
@@ -117,10 +676,331 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_f_32(double self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_ffi_compressor_params(
+    FfiCompressorParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_core_snapshot(
+    FfiCoreSnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_delay_params(
+    FfiDelayParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_eq_params(
+    FfiEqParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_fx_params(
+    FfiFxParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_playback_snapshot(
+    FfiPlaybackSnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_reverb_params(
+    FfiReverbParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_scan_progress(
+    FfiScanProgress self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_sound_state(
+    FfiSoundState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ffi_track_row(
+    FfiTrackRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_i_64(
+    PlatformInt64 self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_f_32(double self, SseSerializer serializer);
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
+  void sse_encode_ffi_album_page(FfiAlbumPage self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_album_row(FfiAlbumRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_artist_page(FfiArtistPage self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_artist_row(FfiArtistRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_compressor_params(
+    FfiCompressorParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_core_event(FfiCoreEvent self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_core_snapshot(
+    FfiCoreSnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_core_start_info(
+    FfiCoreStartInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_delay_params(
+    FfiDelayParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_dsp_params(FfiDspParams self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_eq_band(FfiEqBand self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_eq_params(FfiEqParams self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_fx_params(FfiFxParams self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_library_root(
+    FfiLibraryRoot self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_list_info(FfiListInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_local_search_result(
+    FfiLocalSearchResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_media_file_info(
+    FfiMediaFileInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_output_device(
+    FfiOutputDevice self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_playback_snapshot(
+    FfiPlaybackSnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_playlist_item_row(
+    FfiPlaylistItemRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_playlist_row(
+    FfiPlaylistRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_preset_row(FfiPresetRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_queue_item_row(
+    FfiQueueItemRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_queue_window(
+    FfiQueueWindow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_reverb_params(
+    FfiReverbParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_scan_progress(
+    FfiScanProgress self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_sound_state(FfiSoundState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_stereo_params(
+    FfiStereoParams self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_track_details(
+    FfiTrackDetails self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_track_row(FfiTrackRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ffi_waveform_peak(
+    FfiWaveformPeak self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_i_16(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_i_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_i_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_ffi_album_row(
+    List<FfiAlbumRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_artist_row(
+    List<FfiArtistRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_eq_band(
+    List<FfiEqBand> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_library_root(
+    List<FfiLibraryRoot> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_media_file_info(
+    List<FfiMediaFileInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_output_device(
+    List<FfiOutputDevice> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_playlist_item_row(
+    List<FfiPlaylistItemRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_playlist_row(
+    List<FfiPlaylistRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_preset_row(
+    List<FfiPresetRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_queue_item_row(
+    List<FfiQueueItemRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_track_row(
+    List<FfiTrackRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_waveform_peak(
+    List<FfiWaveformPeak> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_prim_i_64_strict(
+    Int64List self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_prim_u_8_strict(
@@ -129,19 +1009,85 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_spike_track_row(
-    List<SpikeTrackRow> self,
+  void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_f_32(double? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_compressor_params(
+    FfiCompressorParams? self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_opt_String(String? self, SseSerializer serializer);
+  void sse_encode_opt_box_autoadd_ffi_core_snapshot(
+    FfiCoreSnapshot? self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_spike_list_info(SpikeListInfo self, SseSerializer serializer);
+  void sse_encode_opt_box_autoadd_ffi_delay_params(
+    FfiDelayParams? self,
+    SseSerializer serializer,
+  );
 
   @protected
-  void sse_encode_spike_track_row(SpikeTrackRow self, SseSerializer serializer);
+  void sse_encode_opt_box_autoadd_ffi_eq_params(
+    FfiEqParams? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_playback_snapshot(
+    FfiPlaybackSnapshot? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_reverb_params(
+    FfiReverbParams? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_scan_progress(
+    FfiScanProgress? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_sound_state(
+    FfiSoundState? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_ffi_track_row(
+    FfiTrackRow? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_64(
+    PlatformInt64? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_8(int? self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
@@ -157,9 +1103,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_i_32(int self, SseSerializer serializer);
 }
 
 // Section: wire_class
