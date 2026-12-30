@@ -1,0 +1,19 @@
+[package]
+name = "aether-ffi"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+aether-db.workspace = true
+aether-domain.workspace = true
+flutter_rust_bridge = "=2.13.0"
+parking_lot.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

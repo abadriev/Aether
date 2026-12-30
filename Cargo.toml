@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/aether-domain",
     "crates/aether-db",
+    "crates/aether-ffi",
     "crates/aether-cli",
 ]
 
