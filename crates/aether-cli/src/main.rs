@@ -1,14 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use aether_db::Db;
+use aether_db::repo::artworks;
 use aether_db::repo::media_files::{self, NewMediaFile};
 use aether_db::repo::roots;
 use aether_db::repo::tracks::{self, NewTrack};
 use aether_domain::{
-    Availability, MediaFileKind, Origin, RootLocation, TrackQuery, TrackScope, TrackSort,
+    Availability, MediaFileKind, Origin, RootLocation, ScanMode, ScanTicket, TrackQuery,
+    TrackScope, TrackSort,
 };
-use clap::{Parser, Subcommand};
+use aether_library::{ScanConfig, Scanner};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +23,21 @@ use clap::{Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliScanMode {
+    Incremental,
+    Full,
+}
+
+impl From<CliScanMode> for ScanMode {
+    fn from(m: CliScanMode) -> Self {
+        match m {
+            CliScanMode::Incremental => ScanMode::Incremental,
+            CliScanMode::Full => ScanMode::Full,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -30,6 +50,26 @@ enum Command {
         queries: usize,
         #[arg(long)]
         path: Option<PathBuf>,
+    },
+    /// Scan a local music directory into an Aether SQLite database with live progress.
+    Scan {
+        /// Directory containing local audio files.
+        dir: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliScanMode::Incremental)]
+        mode: CliScanMode,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
+    /// Generate N real tiny audio files (+ corrupt files) and benchmark initial scan, re-scan, and cancel.
+    BenchScan {
+        #[arg(long, default_value_t = 10_000)]
+        count: usize,
+        #[arg(long)]
+        threads: Option<usize>,
     },
 }
 
@@ -45,7 +85,227 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             queries,
             path,
         } => run_bench_db(count, queries, path),
+        Command::Scan {
+            dir,
+            db,
+            cache,
+            mode,
+            threads,
+        } => run_scan(dir, db, cache, mode.into(), threads),
+        Command::BenchScan { count, threads } => run_bench_scan(count, threads),
     }
+}
+
+fn run_scan(
+    dir: PathBuf,
+    db_opt: Option<PathBuf>,
+    cache_opt: Option<PathBuf>,
+    mode: ScanMode,
+    threads: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _tmp = if db_opt.is_none() || cache_opt.is_none() {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let db_path = match db_opt {
+        Some(p) => p,
+        None => _tmp
+            .as_ref()
+            .ok_or("missing tempdir")?
+            .path()
+            .join("aether.db"),
+    };
+    let cache_dir = match cache_opt {
+        Some(p) => p,
+        None => _tmp.as_ref().ok_or("missing tempdir")?.path().join("cache"),
+    };
+
+    let db = Db::open(&db_path)?;
+    let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let root_path_str = canon_dir.to_string_lossy().to_string();
+    let root_id = db.writer().exec(move |tx| {
+        roots::add(
+            tx,
+            &RootLocation {
+                path: root_path_str,
+                bookmark: None,
+            },
+        )
+    })?;
+
+    let cfg = ScanConfig {
+        cache_dir,
+        mode,
+        threads,
+        ticket: ScanTicket(1),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let summary = Scanner::scan_root(&db, root_id, canon_dir, &cfg, cancel, |p| {
+        println!(
+            "[scan] {}/{} | added={} updated={} failed={} done={}",
+            p.scanned,
+            p.total.map(|t| t.to_string()).unwrap_or_else(|| "?".into()),
+            p.added,
+            p.updated,
+            p.failed,
+            p.done
+        );
+    })?;
+
+    let art_count = db.readers().read(artworks::count)?;
+    let track_count = db.readers().read(tracks::count_library)?;
+    println!(
+        "Scan complete in {} ms: walked={} unchanged={} added={} updated={} moved={} removed={} failed={} | tracks={} artworks={}",
+        summary.elapsed_ms,
+        summary.walked,
+        summary.unchanged,
+        summary.added,
+        summary.updated,
+        summary.moved,
+        summary.removed,
+        summary.failed,
+        track_count,
+        art_count
+    );
+
+    db.shutdown()?;
+    Ok(())
+}
+
+fn run_bench_scan(count: usize, threads: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let music_dir = tmp.path().join("music");
+    let cache_dir = tmp.path().join("cache");
+    let db_path = tmp.path().join("scan_bench.db");
+    std::fs::create_dir_all(&music_dir)?;
+
+    let gen_start = Instant::now();
+    // Spread across 100 album folders (100 tracks per folder) to resemble a real music library.
+    let wav_template = minimal_wav_bytes();
+    let corrupt_count = 10usize.min(count / 100);
+    for i in 0..count {
+        let folder = music_dir.join(format!("Album_{:03}", i / 100));
+        if i % 100 == 0 {
+            std::fs::create_dir_all(&folder)?;
+        }
+        if i < corrupt_count {
+            std::fs::write(
+                folder.join(format!("corrupt_{i:05}.mp3")),
+                b"NOT_AN_AUDIO_FILE",
+            )?;
+        } else {
+            let p = folder.join(format!("Track_{i:05}.wav"));
+            write_unique_wav(&p, &wav_template, i as u32)?;
+        }
+    }
+    println!(
+        "Generated {} files ({} corrupt) in {:.2} s",
+        count,
+        corrupt_count,
+        gen_start.elapsed().as_secs_f64()
+    );
+
+    let db = Db::open(&db_path)?;
+    let root_path_str = music_dir.to_string_lossy().to_string();
+    let root_id = db.writer().exec(move |tx| {
+        roots::add(
+            tx,
+            &RootLocation {
+                path: root_path_str,
+                bookmark: None,
+            },
+        )
+    })?;
+
+    let cfg = ScanConfig {
+        cache_dir: cache_dir.clone(),
+        mode: ScanMode::Incremental,
+        threads,
+        ticket: ScanTicket(1),
+    };
+
+    // 1. Initial scan
+    let cancel1 = Arc::new(AtomicBool::new(false));
+    let s1 = Scanner::scan_root(&db, root_id, music_dir.clone(), &cfg, cancel1, |_| {})?;
+    println!(
+        "Initial scan ({} files): {} ms | added={} failed={}",
+        s1.walked, s1.elapsed_ms, s1.added, s1.failed
+    );
+
+    // 2. Unchanged incremental re-scan (DoD: <= 1500 ms)
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let s2 = Scanner::scan_root(&db, root_id, music_dir.clone(), &cfg, cancel2, |_| {})?;
+    println!(
+        "Unchanged re-scan ({} files): {} ms | unchanged={} added={} updated={} failed={}",
+        s2.walked, s2.elapsed_ms, s2.unchanged, s2.added, s2.updated, s2.failed
+    );
+
+    // 3. Cancellation latency test on full re-scan (DoD: <= 200 ms)
+    let cancel3 = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel3);
+    let cancel_started = Arc::new(parking_lot::Mutex::new(None::<Instant>));
+    let cancel_started_clone = Arc::clone(&cancel_started);
+    let trigger_handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        *cancel_started_clone.lock() = Some(Instant::now());
+        cancel_trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let full_cfg = ScanConfig {
+        mode: ScanMode::Full,
+        ticket: ScanTicket(3),
+        ..cfg
+    };
+    let s3 = Scanner::scan_root(&db, root_id, music_dir, &full_cfg, cancel3, |_| {})?;
+    let _ = trigger_handle.join();
+    let cancel_ms = cancel_started
+        .lock()
+        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    println!(
+        "Cancel latency (Full scan): {:.2} ms | cancelled={}",
+        cancel_ms, s3.cancelled
+    );
+
+    db.shutdown()?;
+    Ok(())
+}
+
+/// Builds a valid 44.1 kHz 16-bit stereo PCM WAV header + 0.1 s silent payload (~17 KB? No, 256 frames = 1068 bytes).
+fn minimal_wav_bytes() -> Vec<u8> {
+    let sample_rate: u32 = 44_100;
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let frames: u32 = 64;
+    let data_len = frames * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let block_align = channels * (bits_per_sample / 8);
+    let riff_size = 36 + data_len;
+
+    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.resize(44 + data_len as usize, 0);
+    buf
+}
+
+fn write_unique_wav(path: &Path, template: &[u8], seed: u32) -> std::io::Result<()> {
+    let mut bytes = template.to_vec();
+    // Stamp unique sample bytes so every file has a distinct partial hash.
+    let s = seed.to_le_bytes();
+    bytes[44..48].copy_from_slice(&s);
+    std::fs::write(path, bytes)
 }
 
 fn run_bench_db(

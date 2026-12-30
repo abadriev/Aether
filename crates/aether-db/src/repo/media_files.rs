@@ -130,6 +130,98 @@ pub fn find_by_partial_hash(
     .map_err(map_rusqlite_err)
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredRootFile {
+    pub id: MediaFileId,
+    pub track_id: TrackId,
+    pub path: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub partial_hash: Option<Vec<u8>>,
+}
+
+pub fn list_for_root(conn: &Connection, root_id: RootId) -> DbResult<Vec<StoredRootFile>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, track_id, path, size_bytes, mtime_ns, partial_hash
+             FROM media_files
+             WHERE kind = 0 AND root_id = ?1",
+        )
+        .map_err(map_rusqlite_err)?;
+    let rows = stmt
+        .query_map(params![root_id.0], |r| {
+            Ok(StoredRootFile {
+                id: MediaFileId(r.get(0)?),
+                track_id: TrackId(r.get(1)?),
+                path: r.get(2)?,
+                size_bytes: r.get::<_, i64>(3)? as u64,
+                mtime_ns: r.get(4)?,
+                partial_hash: r.get(5)?,
+            })
+        })
+        .map_err(map_rusqlite_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(map_rusqlite_err)?);
+    }
+    Ok(out)
+}
+
+pub fn update_moved(
+    conn: &Connection,
+    id: MediaFileId,
+    new_rel_path: &str,
+    mtime_ns: i64,
+    scanned_at: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE media_files SET path = ?1, mtime_ns = ?2, scanned_at = ?3 WHERE id = ?4",
+        params![new_rel_path, mtime_ns, scanned_at, id.0],
+    )?;
+    Ok(())
+}
+
+pub fn update_probed(conn: &Connection, id: MediaFileId, f: &NewMediaFile) -> DbResult<()> {
+    let format = AudioFormat::from_codec(&f.codec);
+    let is_lossless = format.is_lossless();
+    let quality_rank = compute_quality_rank(format, f.bit_depth, f.sample_rate, f.bitrate_kbps);
+    conn.execute(
+        "UPDATE media_files
+         SET size_bytes = ?1, mtime_ns = ?2, partial_hash = ?3,
+             file_ext = ?4, codec = ?5, container = ?6,
+             is_lossless = ?7, quality_rank = ?8,
+             sample_rate = ?9, channels = ?10, bit_depth = ?11,
+             bitrate_kbps = ?12, scanned_at = ?13
+         WHERE id = ?14",
+        params![
+            f.size_bytes as i64,
+            f.mtime_ns,
+            f.partial_hash,
+            f.file_ext.to_ascii_lowercase(),
+            f.codec.to_ascii_lowercase(),
+            f.container,
+            i64::from(is_lossless),
+            i64::from(quality_rank),
+            f.sample_rate.map(i64::from),
+            f.channels.map(i64::from),
+            f.bit_depth.map(i64::from),
+            f.bitrate_kbps.map(i64::from),
+            f.scanned_at,
+            id.0,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn count_for_track(conn: &Connection, track_id: TrackId) -> DbResult<u32> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM media_files WHERE track_id = ?1",
+        params![track_id.0],
+        |r| r.get(0),
+    )?;
+    Ok(n as u32)
+}
+
 pub fn delete(conn: &Connection, id: MediaFileId) -> DbResult<bool> {
     let changed = conn.execute("DELETE FROM media_files WHERE id = ?1", params![id.0])?;
     Ok(changed > 0)

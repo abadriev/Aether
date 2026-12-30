@@ -124,6 +124,79 @@ pub fn insert_batch(conn: &Connection, batch: &[NewTrack]) -> DbResult<Vec<Track
     Ok(ids)
 }
 
+pub fn find_duplicate_match(
+    conn: &Connection,
+    isrc: Option<&str>,
+    title: &str,
+    artist_display: &str,
+    album_id: Option<AlbumId>,
+    duration_ms: u32,
+) -> DbResult<Option<TrackId>> {
+    if let Some(code) = isrc
+        && !code.trim().is_empty()
+        && let Some(id) = conn
+            .query_row(
+                "SELECT id FROM tracks WHERE isrc = ?1 LIMIT 1",
+                params![code.trim()],
+                |r| Ok(TrackId(r.get(0)?)),
+            )
+            .optional()?
+    {
+        return Ok(Some(id));
+    }
+
+    let title_norm = normalize::for_search(title);
+    let artist_lower = artist_display.to_lowercase();
+    let row = conn
+        .query_row(
+            "SELECT id FROM tracks
+             WHERE title_norm = ?1
+               AND LOWER(artist_display) = ?2
+               AND IFNULL(album_id, 0) = IFNULL(?3, 0)
+               AND (?4 = 0 OR duration_ms = 0 OR ABS(duration_ms - ?4) <= 3000)
+             LIMIT 1",
+            params![
+                title_norm,
+                artist_lower,
+                album_id.map(|id| id.0),
+                i64::from(duration_ms),
+            ],
+            |r| Ok(TrackId(r.get(0)?)),
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub fn enrich_on_attach(
+    conn: &Connection,
+    id: TrackId,
+    artwork_id: Option<ArtworkId>,
+    year: Option<i32>,
+    genre: Option<&str>,
+    isrc: Option<&str>,
+    now_ms: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE tracks
+         SET availability = 0,
+             artwork_id = COALESCE(artwork_id, ?1),
+             year = COALESCE(year, ?2),
+             genre = COALESCE(genre, ?3),
+             isrc = COALESCE(isrc, ?4),
+             updated_at = ?5
+         WHERE id = ?6",
+        params![
+            artwork_id.map(|a| a.0),
+            year.map(i64::from),
+            genre,
+            isrc,
+            now_ms,
+            id.0,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn update_availability(
     conn: &Connection,
     id: TrackId,

@@ -45,3 +45,18 @@ pub fn upsert_by_hash(conn: &Connection, art: &NewArtwork) -> DbResult<ArtworkId
     )?;
     Ok(ArtworkId(conn.last_insert_rowid()))
 }
+
+pub fn list_all_hashes(conn: &Connection) -> DbResult<Vec<(ArtworkId, Vec<u8>)>> {
+    let mut stmt = conn.prepare_cached("SELECT id, hash FROM artworks")?;
+    let rows = stmt.query_map([], |r| Ok((ArtworkId(r.get(0)?), r.get(1)?)))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn count(conn: &Connection) -> DbResult<u32> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM artworks", [], |r| r.get(0))?;
+    Ok(n as u32)
+}

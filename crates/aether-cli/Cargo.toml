@@ -9,7 +9,9 @@ rust-version.workspace = true
 [dependencies]
 aether-db.workspace = true
 aether-domain.workspace = true
+aether-library.workspace = true
 clap.workspace = true
+parking_lot.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

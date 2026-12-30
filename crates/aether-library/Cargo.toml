@@ -1,0 +1,25 @@
+[package]
+name = "aether-library"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aether-db.workspace = true
+aether-domain.workspace = true
+blake3.workspace = true
+crossbeam-channel.workspace = true
+fast_image_resize.workspace = true
+image.workspace = true
+jwalk.workspace = true
+lofty.workspace = true
+notify-debouncer-mini.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

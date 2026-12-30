@@ -10,6 +10,7 @@ use std::path::Path;
 
 pub use error::{DbError, DbResult};
 pub use readers::DbReaders;
+pub use rusqlite::Transaction;
 pub use writer::{DbWriter, WriterConfig};
 
 /// Owns the dedicated SQLite writer thread and read-only connection pool.
