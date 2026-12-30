@@ -19,6 +19,7 @@
 | Буфер RT-потока | **rtrb** (lock-free SPSC) | Без блокировок и аллокаций в аудиоколбэке |
 | Сеть/асинхронность | **tokio** (ограниченный пул) + **reqwest** (rustls) | Загрузки и API никогда не трогают UI- и аудиопотоки |
 | Системный плеер | **souvlaki** на десктопе | Windows SMTC (медиаклавиши, оверлей громкости), macOS Now Playing |
+| Звуковая лаборатория | **signalsmith-stretch** (темп/тон), **biquad** (эквалайзер), свои компрессор/дилей/реверб/лимитер, **ort** (ИИ-разделение на стемы, опционально) | Настройки звука в духе [untitled]: скорость, тон, гейн, A-B луп, стемы, эффекты. Подробно — раздел 7 |
 
 ### Граница по Spotify (важно для этапа 5)
 Spotify Web API отдаёт только **метаданные** (поиск, треки, альбомы, плейлисты, ISRC); сам звук защищён Widevine DRM, и обход DRM в эту архитектуру **не закладывается**. Поэтому Spotify в Aether — это провайдер каталога и импорта плейлистов, а аудио для офлайна получает отдельный слой `AudioResolver`: SoundCloud (потоки, которые отдаёт официальный API), совпадение с уже имеющимися локальными файлами (по ISRC / название+исполнитель+длительность) и будущие источники через тот же интерфейс.
@@ -63,6 +64,10 @@ Flutter-выбор подтверждается **спайком на Этапе
 | Кольцевой буфер | `rtrb` | Один производитель (поток декодера) → один потребитель (колбэк) |
 | Метаданные | `lofty` | Теги + встроенные обложки |
 | Контроль RT | `assert_no_alloc` | Только debug: паника при аллокации в колбэке |
+| Темп и тон независимо | `signalsmith-stretch` | Обёртка над C++ Signalsmith Stretch, MIT. Rubber Band отклонён (GPL/коммерческая), SoundTouch — LGPL (проблема статической линковки на iOS) |
+| Фильтры эквалайзера | `biquad` | Коэффициенты по RBJ Audio EQ Cookbook; пересчёт без аллокаций |
+| БПФ (для стемов) | `rustfft` | STFT/iSTFT вне ONNX-графа |
+| Инференс стемов | `ort` (ONNX Runtime) | Feature `stems`, по умолчанию выключен; модель скачивается по запросу |
 
 ### 1.5 Прочие крейты ядра
 `tokio` (rt-multi-thread, 2 воркера), `tokio-util` (`CancellationToken`), `reqwest` (rustls), `serde`/`serde_json`, `thiserror`, `tracing` + `tracing-appender` (лог в файл с ротацией), `crossbeam-channel`, `parking_lot`, `rayon` (ограниченный пул для сканера), `jwalk` (параллельный обход каталогов), `notify` (+ debouncer), `blake3`, `fast_image_resize` + `image` (миниатюры), `unicode-normalization`, `keyring` (Windows Credential Manager / macOS Keychain), `oauth2` (PKCE), `async-trait`, `zeroize`, `souvlaki`, `dirs`.
@@ -154,7 +159,8 @@ flowchart LR
 | `aether-downloads` | Очередь заданий, докачка (HTTP Range), HLS-сегменты, проверка файла, атомарная публикация, квота и LRU-вытеснение | `DownloadManager`, `CacheManager` |
 | `aether-core` | Оркестрация: очередь ↔ движок, предзагрузка следующего трека, сохранение состояния, реестр `ListHandle`, EventBus | `AetherCore` и `*Api` |
 | `aether-ffi` | Обёртки для flutter_rust_bridge, DTO-маппинг, `StreamSink` событий | Сгенерированный Dart API |
-| `aether-cli` | Безголовый стенд для каждого этапа: `scan`, `search`, `play`, `download`, `bench` | Бинарник для проверки ядра без UI |
+| `aether-stems` | ИИ-разделение трека на 4 стема (фоновая задача), загрузка и проверка модели, кодирование стемов в кэш | `StemSeparator`, `StemJob` |
+| `aether-cli` | Безголовый стенд для каждого этапа: `scan`, `search`, `play`, `download`, `bench`, `fx`, `stems` | Бинарник для проверки ядра без UI |
 
 ### 2.4 Контракты модулей
 
@@ -231,6 +237,7 @@ impl AetherCore {
     pub fn playlists(&self) -> PlaylistApi;
     pub fn offline(&self)   -> OfflineApi;
     pub fn auth(&self)      -> AuthApi;
+    pub fn sound(&self)     -> SoundApi;   // раздел 7
 
     /// Сохранить состояние, остановить движок и пулы; join потоков с таймаутом 2 с.
     pub fn shutdown(self) -> Result<(), CoreError>;
@@ -319,6 +326,10 @@ pub enum CoreEvent {
     Import(ImportProgress),
     Auth { provider: ProviderId, state: AuthState },
     Notice(CoreError),                       // нефатальная ошибка для показа пользователю
+    Sound(SoundState),                       // параметры звука применены (раздел 7)
+    Levels { peak_l_db: f32, peak_r_db: f32, gain_reduction_db: f32 }, // только в отзывчивом режиме, ≤ 20 Гц
+    Stems(StemProgress),
+    Export(ExportProgress),
 }
 
 /// RemoteTrack — результат удалённого поиска. key указывает в LRU-кэш ядра (в памяти, ≤ 2000 записей),
@@ -381,6 +392,8 @@ pub enum SourceSpec {
     /// (не колбэк) на condvar и шлёт EngineEvent::Buffering.
     Growing { path: PathBuf, progress: Arc<DownloadProgressCell> },
     Platform(PlatformMediaRef),
+    /// 4 стема одного трека, декодируются синхронно и сводятся в потоке декодера (раздел 7).
+    Stems { files: [PathBuf; 4] },
 }
 
 pub trait SourceOpener: Send + Sync { fn open(&self, s: &SourceSpec) -> Result<Box<dyn MediaSource>, AudioError>; }
@@ -410,6 +423,9 @@ pub enum EngineCommand {
     Seek { ms: u64 },
     SetVolume(f32),
     SetDevice(Option<DeviceId>),
+    SetDsp(Box<DspParams>),            // применяется потоком декодера между блоками, с интерполяцией
+    SetLoop(Option<LoopRegion>),
+    SetResponsive(bool),               // true: держать заполнение кольца ≤ 60 мс (открыта Звуковая лаборатория)
 }
 
 pub enum EngineEvent {
@@ -422,6 +438,8 @@ pub enum EngineEvent {
     Error { session: Option<SessionId>, error: AudioError },
     DeviceLost, DevicesChanged,
     Stats(EngineStats),                                                 // underruns, заполненность кольца
+    Levels { peak_l_db: f32, peak_r_db: f32, gain_reduction_db: f32 },  // только в отзывчивом режиме
+    LoopWrapped { session: SessionId },
 }
 ```
 
@@ -744,7 +762,7 @@ CREATE INDEX ix_download_queue         ON download_jobs(state, priority DESC, cr
 
 CREATE TABLE cache_entries (
   id              INTEGER PRIMARY KEY,
-  kind            INTEGER NOT NULL CHECK (kind IN (0,1)),   -- 0 audio, 1 artwork
+  kind            INTEGER NOT NULL CHECK (kind IN (0,1,2)), -- 0 audio, 1 artwork, 2 stem
   media_file_id   INTEGER REFERENCES media_files(id) ON DELETE CASCADE,
   artwork_id      INTEGER REFERENCES artworks(id)    ON DELETE CASCADE,
   path            TEXT    NOT NULL UNIQUE,                  -- относительно cache_dir
@@ -752,7 +770,7 @@ CREATE TABLE cache_entries (
   pinned          INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)), -- 1 = трек в медиатеке, не вытесняется
   last_access_at  INTEGER NOT NULL,
   created_at      INTEGER NOT NULL,
-  CHECK ((kind = 0 AND media_file_id IS NOT NULL) OR (kind = 1 AND artwork_id IS NOT NULL))
+  CHECK ((kind = 0 AND media_file_id IS NOT NULL) OR (kind = 1 AND artwork_id IS NOT NULL) OR kind = 2)
 ) STRICT;
 CREATE INDEX ix_cache_lru ON cache_entries(pinned, last_access_at);
 
@@ -768,6 +786,50 @@ CREATE INDEX ix_play_history_track ON play_history(track_id, started_at DESC);
 CREATE TABLE settings (
   key    TEXT PRIMARY KEY,
   value  TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Звуковая лаборатория (раздел 7). Глобальная цепочка эффектов хранится в settings под ключом 'sound.global' (JSON FxParams).
+CREATE TABLE sound_presets (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT    NOT NULL UNIQUE,
+  builtin     INTEGER NOT NULL DEFAULT 0 CHECK (builtin IN (0,1)),
+  params      TEXT    NOT NULL,                 -- JSON FxParams, поле version внутри
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE track_sound (
+  track_id      INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+  speed         REAL    NOT NULL DEFAULT 1.0 CHECK (speed BETWEEN 0.5 AND 2.0),
+  pitch_cents   INTEGER NOT NULL DEFAULT 0   CHECK (pitch_cents BETWEEN -1200 AND 1200),
+  speed_mode    INTEGER NOT NULL DEFAULT 0   CHECK (speed_mode IN (0,1)),  -- 0 независимо, 1 varispeed (как пластинка)
+  gain_db       REAL    NOT NULL DEFAULT 0   CHECK (gain_db BETWEEN -24.0 AND 12.0),
+  loop_a_ms     INTEGER,
+  loop_b_ms     INTEGER,
+  loop_enabled  INTEGER NOT NULL DEFAULT 0   CHECK (loop_enabled IN (0,1)),
+  fx_override   TEXT,                           -- JSON FxParams, если у трека своя цепочка; NULL = глобальная
+  stem_mix      TEXT,                           -- JSON StemMix
+  updated_at    INTEGER NOT NULL,
+  CHECK (loop_a_ms IS NULL OR loop_b_ms IS NULL OR loop_b_ms > loop_a_ms)
+) STRICT;
+
+CREATE TABLE stem_sets (
+  id             INTEGER PRIMARY KEY,
+  media_file_id  INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+  model          TEXT    NOT NULL,              -- идентификатор модели + blake3 файла весов
+  state          INTEGER NOT NULL CHECK (state BETWEEN 0 AND 4), -- 0 queued, 1 running, 2 done, 3 failed, 4 cancelled
+  progress       REAL    NOT NULL DEFAULT 0,
+  last_error     TEXT,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  UNIQUE (media_file_id, model)
+) STRICT;
+
+CREATE TABLE stem_files (
+  stem_set_id     INTEGER NOT NULL REFERENCES stem_sets(id) ON DELETE CASCADE,
+  stem            INTEGER NOT NULL CHECK (stem BETWEEN 0 AND 3), -- 0 vocals, 1 drums, 2 bass, 3 other
+  cache_entry_id  INTEGER NOT NULL REFERENCES cache_entries(id) ON DELETE CASCADE,
+  PRIMARY KEY (stem_set_id, stem)
 ) STRICT, WITHOUT ROWID;
 
 -- Полнотекстовый поиск. rowid = tracks.id. Обновляется репозиторием в той же транзакции,
@@ -871,9 +933,22 @@ Aether/
 │   │   │   │   └── opus.rs
 │   │   │   ├── dsp/
 │   │   │   │   ├── mod.rs
+│   │   │   │   ├── chain.rs          # FxChain: порядок блоков, bypass, применение DspParams
+│   │   │   │   ├── smooth.rs         # сглаживание параметров (без щелчков)
 │   │   │   │   ├── resample.rs
-│   │   │   │   ├── gain.rs           # громкость + ReplayGain
+│   │   │   │   ├── stretch.rs        # signalsmith-stretch: темп и тон; varispeed через rubato
+│   │   │   │   ├── eq.rs             # 10-полосный параметрический + предусиление
+│   │   │   │   ├── dynamics.rs       # компрессор
+│   │   │   │   ├── delay.rs
+│   │   │   │   ├── reverb.rs         # Freeverb-подобный, буферы выделяются при открытии сессии
+│   │   │   │   ├── stereo.rs         # баланс, ширина, моно, смена каналов
+│   │   │   │   ├── gain.rs           # гейн + ReplayGain
+│   │   │   │   ├── limiter.rs        # true-peak защита от клиппинга
+│   │   │   │   ├── meter.rs          # пиковые уровни для UI
 │   │   │   │   └── fade.rs
+│   │   │   ├── loop_region.rs        # A-B луп с кроссфейдом в точке стыка
+│   │   │   ├── stem_mix.rs           # синхронное декодирование и сведение 4 стемов
+│   │   │   ├── render.rs             # офлайн-рендер цепочки в файл (экспорт)
 │   │   │   ├── output/
 │   │   │   │   ├── mod.rs            # трейт AudioOutput
 │   │   │   │   ├── cpal_out.rs
@@ -886,6 +961,9 @@ Aether/
 │   │       ├── decode_fixtures.rs
 │   │       ├── gapless.rs
 │   │       ├── seek.rs
+│   │       ├── dsp_neutral.rs        # нейтральные параметры = бит-в-бит выход
+│   │       ├── dsp_response.rs       # АЧХ эквалайзера, точность тона и темпа
+│   │       ├── loop_region.rs
 │   │       └── soak.rs               # #[ignore], запускается явно
 │   ├── aether-library/
 │   │   ├── Cargo.toml
@@ -952,6 +1030,7 @@ Aether/
 │   │       │   ├── queue.rs
 │   │       │   ├── playlists.rs
 │   │       │   ├── offline.rs
+│   │       │   ├── sound.rs
 │   │       │   └── auth.rs
 │   │       └── services/
 │   │           ├── playback_controller.rs  # связка очередь ↔ движок, предзагрузка следующего
@@ -960,6 +1039,9 @@ Aether/
 │   │           ├── scan_service.rs
 │   │           ├── download_service.rs
 │   │           ├── import_service.rs
+│   │           ├── sound_service.rs        # слияние глобальных/потрековых настроек → DspParams
+│   │           ├── stem_service.rs
+│   │           ├── export_service.rs
 │   │           └── persistence.rs          # отложенное сохранение состояния
 │   ├── aether-ffi/
 │   │   ├── Cargo.toml                # crate-type = ["cdylib", "staticlib"]
@@ -976,8 +1058,17 @@ Aether/
 │   │           ├── queue.rs
 │   │           ├── playlists.rs
 │   │           ├── offline.rs
+│   │           ├── sound.rs          # SoundApi (раздел 7)
 │   │           ├── auth.rs
 │   │           └── host.rs           # host_* — вход для мобильных реализаций PlatformHost
+│   ├── aether-stems/
+│   │   ├── Cargo.toml                # feature-gated в aether-core (feature "stems")
+│   │   └── src/
+│   │       ├── lib.rs                # StemSeparator, StemJob
+│   │       ├── model.rs              # загрузка, проверка blake3, версия модели
+│   │       ├── stft.rs               # rustfft: STFT/iSTFT вне ONNX-графа
+│   │       ├── infer.rs              # ort-сессия, чанки с перекрытием
+│   │       └── encode.rs             # запись стемов в кэш (FLAC)
 │   └── aether-cli/
 │       ├── Cargo.toml
 │       └── src/
@@ -1032,6 +1123,15 @@ Aether/
 │   │   │   ├── downloads/
 │   │   │   │   ├── downloads_page.dart
 │   │   │   │   └── downloads_controller.dart
+│   │   │   ├── sound_lab/
+│   │   │   │   ├── sound_lab_panel.dart   # боковая панель / нижний лист на мобильных
+│   │   │   │   ├── speed_pitch_card.dart
+│   │   │   │   ├── eq_editor.dart         # кривая АЧХ (CustomPainter) + пресеты
+│   │   │   │   ├── fx_cards.dart          # компрессор, дилей, реверб, стерео
+│   │   │   │   ├── loop_waveform.dart     # волна + маркеры A/B
+│   │   │   │   ├── stems_mixer.dart
+│   │   │   │   ├── level_meter.dart
+│   │   │   │   └── sound_controller.dart
 │   │   │   └── settings/
 │   │   │       ├── settings_page.dart
 │   │   │       ├── roots_section.dart
@@ -1082,12 +1182,14 @@ Aether/
 ### Этап 3 — Аудиодвижок
 - `aether-audio` полностью: symphonia + Opus, cpal, rubato, кольцо с протоколом flush, gapless, предзагрузка, громкость/ReplayGain, fade, смена/потеря устройства, `CaptureOutput`.
 - `aether-cli play <file...>` (с клавишами пауза/перемотка/следующий).
-- **DoD:** все форматы из fixtures декодируются; gapless-тест: рендер разрезанной синусоиды через `CaptureOutput` без разрыва (скачок между соседними сэмплами ниже порога); точность перемотки ±50 мс; `assert_no_alloc` не срабатывает; soak-тест 300 треков — дрейф RSS ≤ 2 МБ, 0 underrun; ручная проверка отключения наушников на реальном устройстве.
+- Звуковая лаборатория, часть движка (раздел 7): `FxChain` со всеми блоками кроме стемов, сглаживание параметров, отзывчивый режим, A-B луп, метры; `aether-cli fx <file> --speed --pitch --eq ...`.
+- **DoD:** все форматы из fixtures декодируются; gapless-тест: рендер разрезанной синусоиды через `CaptureOutput` без разрыва (скачок между соседними сэмплами ниже порога); точность перемотки ±50 мс; `assert_no_alloc` не срабатывает; soak-тест 300 треков — дрейф RSS ≤ 2 МБ, 0 underrun; ручная проверка отключения наушников на реальном устройстве; при нейтральных параметрах выход бит-в-бит равен декодированному сигналу (при совпадении частот); точность тона ±1 цент на синусе 440 Гц, темпа ±0,5% по длительности; АЧХ эквалайзера совпадает с расчётной ±0,5 дБ; стык лупа без скачка; изменение параметра в отзывчивом режиме слышно ≤ 80 мс; загрузка CPU полной цепочки записана в `PERF_BUDGET.md`.
 
 ### Этап 4 — Ядро и UI MVP (локальный плеер)
 - `aether-core`: фасад, EventBus с коалесцированием, реестр `ListHandle`, очередь (shuffle/repeat/«играть следующим»), playback controller с предзагрузкой, плейлисты, сохранение состояния, `desktop_host` (SMTC через souvlaki).
 - `aether-ffi` + генерация биндингов.
 - Flutter: оболочка, медиатека (треки/альбомы/исполнители), плеер-бар, экран «Сейчас играет», панель очереди, плейлисты (drag-and-drop), поиск по медиатеке, настройки корней.
+- Звуковая лаборатория, часть ядра и UI: `SoundApi`, таблицы `sound_presets`/`track_sound`, встроенные пресеты, панель `sound_lab` (без стемов), волна для лупа, горячие клавиши.
 - **DoD:** холодный старт до интерактивного окна на БД 20k треков ≤ 400 мс; прокрутка 50k строк без пропуска кадров (Flutter DevTools, profile-сборка); очередь и позиция восстанавливаются после перезапуска; медиаклавиши и SMTC работают; idle RSS всего процесса записан и ≤ бюджета из спайка.
 
 ### Этап 5 — Онлайн-каталоги
@@ -1103,6 +1205,13 @@ Aether/
 - Упаковка Windows (MSIX или Inno Setup), сбор логов, регрессионные замеры производительности.
 - **DoD:** убийство процесса во время загрузки → после перезапуска докачка с места остановки; лимит кэша соблюдается, закреплённые (в медиатеке) файлы не вытесняются; с отключённой сетью воспроизводится вся офлайн-медиатека; UI не теряет кадры при 3 параллельных загрузках и идущем скане.
 
+### Этап 7 (после MVP) — Стемы и экспорт
+- `aether-stems`: загрузка и проверка модели, STFT вне графа, инференс чанками, запись стемов в кэш; `aether-cli stems <file>`.
+- Движок: `SourceSpec::Stems` + `stem_mix.rs`; ядро: задания стемов, переключение источника на лету без смены позиции.
+- Экспорт «сохранить с эффектами» (офлайн-рендер в FLAC/WAV).
+- Flutter: микшер стемов, прогресс разделения, диалог экспорта.
+- **DoD:** разделение идёт в фоне без underrun воспроизведения и потери кадров UI; отмена ≤ 1 с; пиковая память и время на 3-минутный трек записаны; после завершения инференса память модели освобождается (RSS возвращается к исходному ±10 МБ); сумма стемов при громкости 100% близка к оригиналу (порог SNR фиксируется после первого замера); экспорт бит-в-бит совпадает с `CaptureOutput` для тех же параметров.
+
 ```mermaid
 flowchart LR
     S1["1. Домен + БД + спайк UI"] --> S2["2. Медиатека"]
@@ -1111,8 +1220,9 @@ flowchart LR
     S3 --> S4
     S4 --> S5["5. Онлайн-каталоги"]
     S5 --> S6["6. Офлайн и загрузки"]
+    S4 --> S7["7. Стемы и экспорт (после MVP)"]
 ```
-Этапы 2 и 3 независимы и могут идти параллельно у разных исполнителей.
+Этапы 2 и 3 независимы и могут идти параллельно у разных исполнителей. Этап 7 не зависит от 5–6.
 
 ---
 
@@ -1125,3 +1235,159 @@ flowchart LR
 | Какие потоки SoundCloud отдаёт API для конкретных треков | Зашифрованные HLS-потоки не обрабатываются; трек помечается `Unavailable` для офлайна | Выяснить на реальных ответах API в Этапе 5 |
 | Реальный idle RSS Flutter на Windows | Определяет бюджет памяти и окончательность выбора UI | Спайк 1b |
 | Поддержка Opus в symphonia | Нужен ли `libopus` и как он собирается под все 4 платформы | Проверить на Этапе 3 |
+| Лицензия весов модели стемов (Demucs/HT-Demucs) | Код Demucs — MIT, но условия коммерческого распространения весов неоднозначны; влияет на то, можно ли класть модель в сборку | Проверить перед Этапом 7; до тех пор модель только скачивается по запросу пользователя |
+| Размер модели стемов, пиковая RAM и время инференса на CPU | Определяет размер чанка и выбор модели (полная/облегчённая) | Замер в начале Этапа 7 через `aether-cli stems` |
+| Актуальный API крейта `signalsmith-stretch` (задержка, пресеты качества, форманты) | От этого зависит точный вид `stretch.rs` и компенсация задержки в позиции | Прочитать docs.rs и протестировать на Этапе 3; при нехватке функций — прямой FFI к C++-библиотеке (MIT) |
+
+---
+
+## 7. Звуковая лаборатория (Sound Lab) — настройки звука по мотивам [untitled]
+
+### 7.1 Что умеет [untitled] (исследование)
+Сайт untitled.stream на прямой запрос вернул HTTP 403, поэтому сведения собраны из вторичных источников: описания в App Store и Google Play, обзоры (MusicTech, Upsound), Reddit. Сам я приложение не запускал.
+
+| Функция [untitled] | Насколько подтверждено | Что берём в Aether |
+|---|---|---|
+| Скорость воспроизведения (speed) | Несколько источников, включая описание в сторе | Да |
+| Сдвиг тона (pitch) | Несколько источников | Да, независимо от скорости, плюс режим varispeed |
+| Гейн трека | Описание в сторе | Да |
+| Зацикливание фрагмента (A-B loop) | Обзоры, Reddit | Да |
+| ИИ-разделение на стемы (вокал, ударные, бас, прочее) с соло/мьютом | Описание в сторе (функция подписки) | Да, этап 7, опционально |
+| EQ, компрессия, реверб, дилей | **Источники противоречат друг другу**: одни перечисляют эти эффекты, другие пишут, что встроенного эквалайзера нет и пользователи его просят | Да, независимо от того, есть ли это у [untitled] |
+| Настройки стерео-воспроизведения | Один источник (список изменений Edit Suite) | Да: баланс, ширина, моно, смена каналов |
+| Обрезка и сохранение отредактированной версии | Обзоры | Да, в виде экспорта «с эффектами» (этап 7) |
+| Запись с микрофона, комментарии по таймкодам, приватные ссылки, версии треков | Несколько источников | **Нет**: это функции совместной работы, а не настройки звука |
+
+Что не удалось установить: точные диапазоны скорости и тона в [untitled], есть ли сохранение формант, работают ли эффекты в реальном времени или применяются рендером. Поэтому диапазоны ниже — мои решения для Aether, а не копия [untitled].
+
+### 7.2 Функции и диапазоны в Aether
+
+| Блок | Параметры | Диапазон / шаг | По умолчанию |
+|---|---|---|---|
+| Скорость | `speed` | 0,50–2,00×, шаг 0,01 | 1,00 |
+| Тон | `pitch_cents` | −12…+12 полутонов, точная подстройка ±100 центов | 0 |
+| Режим скорости | `SpeedMode::Independent` (темп и тон раздельно) / `SpeedMode::Varispeed` (как пластинка: тон меняется вместе со скоростью, без артефактов растяжения — для «slowed/sped up») | — | Independent |
+| Гейн | `gain_db` | −24…+12 дБ | 0 |
+| A-B луп | `loop_a_ms`, `loop_b_ms` | минимум 100 мс; кроссфейд на стыке 5 мс | выкл |
+| Эквалайзер | 10 полос (31 Гц–16 кГц), у каждой тип (пик, НЧ/ВЧ-полка, ФНЧ/ФВЧ), частота, усиление ±12 дБ, добротность 0,3–8; предусиление −12…+6 дБ | — | выкл |
+| Компрессор | порог, ratio 1–20, атака 0,1–100 мс, восстановление 10–1000 мс, компенсация усиления, микс | — | выкл |
+| Дилей | время 1–2000 мс или в долях такта (при известном BPM), feedback 0–90%, ФНЧ в петле, микс | — | выкл |
+| Реверб | размер комнаты, затухание, предзадержка 0–200 мс, демпфирование, ширина, микс | — | выкл |
+| Стерео | баланс ±100, ширина 0–200% (mid/side), моно, смена L/R | — | нейтрально |
+| Лимитер | true-peak потолок −1 дБTP, включается автоматически при положительном суммарном усилении | — | авто |
+| Стемы | для каждого из 4 стемов: громкость 0–150%, мьют, соло | — | 100% |
+| Пресеты | встроенные: Flat, Bass Boost, Vocal, Slowed + Reverb, Nightcore, Lo-Fi, Mono Check; пользовательские | — | Flat |
+
+**Области действия:** *глобальная* цепочка (`settings['sound.global']`) применяется ко всем трекам. *Потрековые* настройки (`track_sound`) хранят скорость, тон, гейн, луп, микс стемов и при желании собственную цепочку эффектов, которая заменяет глобальную. Скорость и тон по умолчанию потрековые: замедлил один трек — следующий играет нормально. Это переключается в настройках.
+
+### 7.3 Цепочка обработки
+
+```mermaid
+flowchart LR
+    SRC["Декодер symphonia (или 4 стема → микшер стемов)"] --> LOOP["A-B луп (в координатах исходника)"]
+    LOOP --> ST["Темп/тон: signalsmith-stretch или varispeed (rubato)"]
+    ST --> EQ["Эквалайзер (biquad)"]
+    EQ --> CMP["Компрессор"]
+    CMP --> DLY["Дилей"]
+    DLY --> REV["Реверб"]
+    REV --> STEREO["Стерео"]
+    STEREO --> GAIN["Гейн + ReplayGain"]
+    GAIN --> LIM["Лимитер"]
+    LIM --> RS["Ресемплер под устройство"]
+    RS --> RING["Кольцо rtrb"]
+    RING --> CB["Колбэк: громкость + fade"]
+```
+
+- **Вся цепочка выполняется в потоке декодера**, а не в аудиоколбэке. Колбэк остаётся прежним: кольцо → громкость → fade.
+- **Bypass по блокам:** выключенный блок не вызывается. Если все параметры нейтральны, сигнал проходит бит-в-бит (это проверяется тестом `dsp_neutral.rs`), а CPU-нагрузка такая же, как без лаборатории.
+- **Луп стоит до растяжения**, поэтому точки A/B заданы во времени исходника и не уплывают при смене скорости.
+- **Тон через signalsmith-stretch**, а не через смену частоты дискретизации: так скорость и тон независимы. Режим varispeed просто ресемплирует (rubato) — дешевле и звучит «как пластинка».
+- **Хвосты эффектов:** при паузе или смене трека хвосты реверба и дилея гасятся коротким fade. При gapless-переходе хвост предыдущего трека звучит поверх начала следующего (цепочка общая для сессий).
+
+### 7.4 Контракты
+
+```rust
+// aether-domain/src/sound.rs
+pub enum SpeedMode { Independent, Varispeed }
+
+pub struct DspParams {                 // то, что получает движок: уже слитые глобальные + потрековые
+    pub speed: f32,                    // 0.5..=2.0
+    pub pitch_cents: i16,              // -1200..=1200
+    pub speed_mode: SpeedMode,
+    pub gain_db: f32,
+    pub replaygain_db: f32,
+    pub fx: FxParams,
+    pub stems: Option<StemMix>,
+}
+
+pub struct FxParams {
+    pub version: u16,                  // для миграций JSON пресетов
+    pub eq: Option<EqParams>,          // None = блок выключен
+    pub compressor: Option<CompressorParams>,
+    pub delay: Option<DelayParams>,
+    pub reverb: Option<ReverbParams>,
+    pub stereo: StereoParams,
+    pub limiter: LimiterMode,          // Auto | On | Off
+}
+pub struct EqParams { pub preamp_db: f32, pub bands: [EqBand; 10] }
+pub struct EqBand { pub enabled: bool, pub kind: FilterKind, pub freq_hz: f32, pub gain_db: f32, pub q: f32 }
+pub struct StemMix { pub gain: [f32; 4], pub mute: [bool; 4], pub solo: [bool; 4] } // vocals, drums, bass, other
+pub struct LoopRegion { pub a_ms: u64, pub b_ms: u64 }
+
+pub struct SoundState {                // для UI: что применено сейчас и откуда
+    pub track: Option<TrackId>,
+    pub effective: DspParams,
+    pub fx_source: FxSource,           // Global | Track | Preset(id)
+    pub loop_region: Option<LoopRegion>,
+    pub stems_available: StemAvailability, // None | Processing(progress) | Ready | Unsupported
+}
+```
+
+```rust
+// aether-core: SoundApi — все методы мгновенные, подтверждение приходит событием CoreEvent::Sound
+impl SoundApi {
+    pub fn state(&self) -> SoundState;
+    pub fn set_speed(&self, speed: f32, scope: SoundScope);            // CurrentTrack | Global
+    pub fn set_pitch(&self, cents: i16, scope: SoundScope);
+    pub fn set_speed_mode(&self, mode: SpeedMode, scope: SoundScope);
+    pub fn set_gain(&self, db: f32, scope: SoundScope);
+    pub fn set_fx(&self, fx: FxParams, scope: SoundScope);             // целиком; UI шлёт с троттлингом 30 Гц
+    pub fn set_loop(&self, region: Option<LoopRegion>);                // всегда для текущего трека
+    pub fn reset(&self, scope: SoundScope);
+    pub fn set_responsive(&self, on: bool);                            // UI открыл/закрыл панель
+    pub async fn presets(&self) -> Result<Vec<PresetRow>, CoreError>;
+    pub async fn save_preset(&self, name: String, fx: FxParams) -> Result<PresetId, CoreError>;
+    pub async fn delete_preset(&self, id: PresetId) -> Result<(), CoreError>;
+    pub fn apply_preset(&self, id: PresetId, scope: SoundScope);
+    pub async fn waveform(&self, id: TrackId, buckets: u16) -> Result<Vec<(i8, i8)>, CoreError>; // min/max пиков, кэш на диске
+    pub fn separate_stems(&self, id: TrackId) -> StemTicket;           // feature "stems"
+    pub fn set_stem_mix(&self, mix: StemMix);
+    pub fn export(&self, id: TrackId, req: ExportRequest) -> ExportTicket; // FLAC/WAV, с текущими DspParams
+}
+```
+
+```rust
+// aether-stems
+pub trait StemSeparator: Send + Sync {
+    fn model_info(&self) -> ModelInfo;                 // имя, версия, blake3, размер, частота (обычно 44,1 кГц)
+    /// Работает в выделенном потоке с пониженным приоритетом. Модель загружается при старте задания
+    /// и освобождается по его завершении — в простое память не держится.
+    fn separate(&self, input: &Path, out_dir: &Path, progress: &dyn Fn(f32), cancel: &CancellationToken)
+        -> Result<[PathBuf; 4], StemError>;
+}
+```
+
+### 7.5 Узкие места лаборатории и решения
+
+| Риск | Решение |
+|---|---|
+| **Задержка реакции на ползунок.** Цепочка стоит до кольца на 300 мс, поэтому изменение было бы слышно с опозданием до 300 мс | Отзывчивый режим (`SetResponsive(true)`, пока открыта панель): декодер держит заполнение кольца ≤ 60 мс. Кроме того, при `SetDsp` декодер сбрасывает кольцо по протоколу flush и заново рендерит с позиции, которая реально звучит (`frames_played`). Цель: изменение слышно ≤ 80 мс |
+| **Щелчки и «молния» при движении ползунка** | Каждый параметр сглаживается (`smooth.rs`, 20 мс). Коэффициенты biquad пересчитываются раз в блок (64 сэмпла), а не на каждый сэмпл. Для тона и скорости используются встроенные механизмы растяжителя |
+| **Аллокации при включении эффектов** | Буферы реверба, дилея (максимум 2 с), растяжителя и эквалайзера выделяются при открытии сессии под максимальные параметры. Изменение параметров не аллоцирует. Блок, который включили впервые за сессию, инициализируется на управляющем потоке и передаётся декодеру готовым |
+| **Позиция и длительность при скорости ≠ 1** | Движок считает позицию в исходном времени (`source_ms`) с учётом задержки растяжителя. UI показывает оба значения: время трека и реальное оставшееся время (`(длительность − позиция) / speed`) |
+| **Клиппинг от EQ и гейна** | Внутренний формат f32 с запасом; авто-лимитер −1 дБTP в конце цепочки; в отзывчивом режиме показывается индикатор снижения усиления |
+| **Шторм событий от метров** | `Levels` отправляются только в отзывчивом режиме и не чаще 20 Гц; EventBus сохраняет только последнее значение |
+| **CPU при полной цепочке** | Бюджет на этапе 3 фиксируется замером в `PERF_BUDGET.md`. Растяжитель включается, только если speed ≠ 1 или pitch ≠ 0. На мобильных при энергосбережении (`host.power_state()`) выбирается облегчённый пресет качества растяжителя |
+| **Память и время разделения на стемы** | Отдельный крейт под feature-флагом; модель не входит в установщик, скачивается по запросу и проверяется по blake3. Инференс идёт чанками с перекрытием в одном потоке с пониженным приоритетом и не трогает аудиопоток. После задания модель выгружается. Стемы сохраняются в кэш как FLAC (`cache_entries.kind = 2`), повторное разделение не нужно |
+| **Воспроизведение 4 стемов** | 4 декодера в одном потоке, синхронные по номеру фрейма; суммарная память ≈ 4 сессии без кольцевых буферов (кольцо общее). Переключение «оригинал ↔ стемы» идёт без сдвига позиции, через кроссфейд 20 мс |
+| **Волна для лупа** | Пики считаются один раз в фоне (rayon) по декодированному сигналу, хранятся в `cache/waveforms/<hash>.bin` (2 байта на бакет); UI получает уже уменьшенный массив под ширину экрана |
