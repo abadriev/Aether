@@ -12,17 +12,20 @@
 | Ядро (вся логика) | **Rust**, edition 2024, Cargo workspace | Нет GC → предсказуемая память и real-time-безопасный аудиопоток; один код компилируется под Windows/macOS/iOS/Android |
 | UI | **Flutter** (Dart AOT, рендерер Impeller) + **flutter_rust_bridge v2** | Один UI-код на 4 платформы, GPU-рендер, виртуализированные списки; на порядок легче Electron/WebView |
 | БД | **SQLite** (`rusqlite`, bundled) + **FTS5**, WAL, STRICT-таблицы | Встраиваемая, мгновенно открывается, полнотекстовый поиск по префиксам за миллисекунды |
-| Декодирование | **symphonia** (+ `libopus`-биндинг для Opus) | Чистый Rust: MP3, FLAC, WAV, OGG Vorbis, AAC/ALAC; поддержка gapless-обрезки |
+| Декодирование | **symphonia** (включая MKV/WebM и ISO/MP4) + биндинг **`libopus`** | Lossless (**FLAC** 16/24-bit Hi-Res, ALAC, WAV, AIFF) и lossy (MP3, OGG Vorbis, AAC/M4A, Opus/WebM); gapless |
 | Вывод звука | **cpal** | WASAPI / CoreAudio / AAudio из одного API |
 | Метаданные/обложки | **lofty** | ID3v1/v2, Vorbis Comments, MP4, APE, FLAC Picture |
 | Ресемплинг | **rubato** | Качественный ресемплер без аллокаций в рабочем цикле |
 | Буфер RT-потока | **rtrb** (lock-free SPSC) | Без блокировок и аллокаций в аудиоколбэке |
 | Сеть/асинхронность | **tokio** (ограниченный пул) + **reqwest** (rustls) | Загрузки и API никогда не трогают UI- и аудиопотоки |
+| Онлайн-каталог и звук (0 ₽) | Бесключевые **Deezer / iTunes / MusicBrainz** + **SoundCloud Web v2 / Audius / Piped** + опц. **OpenSubsonic / Cobalt / yt-dlp** | Поиск, стриминг и офлайн-кэш работают сразу без платных API-ключей, с приоритетом честного **FLAC** |
 | Системный плеер | **souvlaki** на десктопе | Windows SMTC (медиаклавиши, оверлей громкости), macOS Now Playing |
 | Звуковая лаборатория | **signalsmith-stretch** (темп/тон), **biquad** (эквалайзер), свои компрессор/дилей/реверб/лимитер, **ort** (ИИ-разделение на стемы, опционально) | Настройки звука в духе [untitled]: скорость, тон, гейн, A-B луп, стемы, эффекты. Подробно — раздел 7 |
 
-### Граница по Spotify (важно для этапа 5)
-Spotify Web API отдаёт только **метаданные** (поиск, треки, альбомы, плейлисты, ISRC); сам звук защищён Widevine DRM, и обход DRM в эту архитектуру **не закладывается**. Поэтому Spotify в Aether — это провайдер каталога и импорта плейлистов, а аудио для офлайна получает отдельный слой `AudioResolver`: SoundCloud (потоки, которые отдаёт официальный API), совпадение с уже имеющимися локальными файлами (по ISRC / название+исполнитель+длительность) и будущие источники через тот же интерфейс.
+### Принцип бесплатного онлайна и приоритета FLAC (важно для этапов 3, 5 и 6)
+1. **Ноль платных API-ключей и разделение ролей:** поиск метаданных (`CatalogProvider`) и получение самого аудиофайла (`AudioResolver`) полностью разделены. Базовый каталог работает из коробки без регистрации ключей и без OAuth через открытые публичные эндпоинты (**Deezer Public API**, резерв **iTunes Search API** и **MusicBrainz + Cover Art Archive** — отдают обложки `1000×1000`, длительность и `ISRC`), а для ремиксов и инди — через **SoundCloud Web v2** (автоизвлечение публичного `client_id` веб-плеера) и **Audius Open API**. Spotify Web API (где звук закрыт Widevine DRM, обход которого **не закладывается**, а Dev Mode требует подписки) вынесен в необязательный модуль импорта плейлистов.
+2. **Каскад бесплатных резолверов звука:** при прослушивании или сохранении трека `ResolverRegistry` опрашивает бесплатные источники в порядке убывания качества: локальное совпадение (`LocalMatch`) → домашний сервер `OpenSubsonic` (`Navidrome`/`Gonic`, если подключён) → встроенные кроссплатформенные резолверы (`Audius`, `Piped/Invidious`, `SoundCloud Web v2`) → опциональные локальные усилители (`Cobalt` в Docker по `Api-Key` для десктопа/мобильных и `yt-dlp` sidecar на десктопе).
+3. **Политика FLAC-first без фейкового апскейла:** среди всех доступных кандидатов и локальных дублей Aether всегда предпочитает **честный lossless, в первую очередь `.flac`** (`FLAC` > `ALAC .m4a` > `WAV`/`AIFF` > high-bitrate lossy > standard lossy). При этом lossy-потоки из сети (`MP3`, `Opus/WebM`, `AAC/M4A`) **никогда не перекодируются в `.flac`**, чтобы не раздувать кэш фальшивым lossless — они сохраняются в своём родном контейнере и каноническом расширении, определённом по сигнатуре файла через `symphonia`. Подробно — раздел 2.7.
 
 ---
 
@@ -57,8 +60,8 @@ Flutter-выбор подтверждается **спайком на Этапе
 ### 1.4 Аудио
 | Задача | Крейт | Примечание |
 |---|---|---|
-| Контейнеры и кодеки | `symphonia` | MP3, FLAC, WAV/AIFF, OGG Vorbis, AAC, ALAC; `enable_gapless` для MP3 (LAME) / AAC |
-| Opus | биндинг к `libopus` | Нативного Opus-декодера в symphonia на момент проектирования нет — **проверить на Этапе 3** |
+| Контейнеры и кодеки | `symphonia` | FLAC (16/24-bit, до 192 кГц), MP3, WAV/AIFF, OGG Vorbis, AAC, ALAC (`.m4a`), MKV/WebM; `enable_gapless` для MP3 (LAME) / AAC |
+| Opus (`.opus`, `.webm`, `.ogg`) | биндинг к `libopus` | Обязателен с Этапа 3: лучшие бесплатные аудиопотоки из Piped/`yt-dlp`/`cobalt` приходят в `WebM/Opus` |
 | Вывод | `cpal` | Windows WASAPI (shared mode), macOS/iOS CoreAudio, Android AAudio |
 | Ресемплинг | `rubato` | Если частота файла ≠ частоте устройства |
 | Кольцевой буфер | `rtrb` | Один производитель (поток декодера) → один потребитель (колбэк) |
@@ -87,7 +90,7 @@ flowchart TD
     CORE["aether-core: фасад AetherCore, сервисы, EventBus, ListHandle"]
     LIB["aether-library: сканер, метаданные, обложки, watcher"]
     AUD["aether-audio: движок воспроизведения"]
-    PROV["aether-providers: Spotify (каталог), SoundCloud, matcher, OAuth"]
+    PROV["aether-providers: бесключевые каталоги, каскад резолверов, matcher"]
     DL["aether-downloads: менеджер загрузок, кэш, квоты"]
     DB["aether-db: SQLite, миграции, репозитории, FTS"]
     DOM["aether-domain: типы, ID, ошибки, нормализация (без IO)"]
@@ -155,7 +158,7 @@ flowchart LR
 | `aether-db` | Схема, миграции, PRAGMA, писатель/читатели, репозитории, построение FTS-запросов | `Db`, `DbWriter`, `*Repo` |
 | `aether-library` | Обход корней, инкрементальное сравнение, разбор тегов, обложки, наблюдение за ФС | `Scanner`, `ScanProgress` |
 | `aether-audio` | Декодирование, вывод, ресемплинг, gapless, перемотка, устройства | `AudioEngine`, `EngineCommand`, `EngineEvent` |
-| `aether-providers` | OAuth (PKCE), HTTP-клиент с rate limit, Spotify-каталог, SoundCloud-каталог и резолвер, matcher | `CatalogProvider`, `AudioResolver`, `ProviderAuth` |
+| `aether-providers` | Бесключевые каталоги (Deezer, iTunes, MusicBrainz, SoundCloud Web v2, Audius, Piped), каскад резолверов звука (+ OpenSubsonic, Cobalt, десктопный `yt-dlp`, опц. Spotify), ранжирование форматов (FLAC-first), matcher | `CatalogProvider`, `AudioResolver`, `ProviderAuth` |
 | `aether-downloads` | Очередь заданий, докачка (HTTP Range), HLS-сегменты, проверка файла, атомарная публикация, квота и LRU-вытеснение | `DownloadManager`, `CacheManager` |
 | `aether-core` | Оркестрация: очередь ↔ движок, предзагрузка следующего трека, сохранение состояния, реестр `ListHandle`, EventBus | `AetherCore` и `*Api` |
 | `aether-ffi` | Обёртки для flutter_rust_bridge, DTO-маппинг, `StreamSink` событий | Сгенерированный Dart API |
@@ -175,9 +178,47 @@ pub struct PlaylistItemId(pub i64); pub struct QueueItemId(pub i64);
 pub struct DownloadJobId(pub i64); pub struct ArtworkId(pub i64);
 pub struct RootId(pub i64);
 
-#[repr(u8)] pub enum ProviderId { Spotify = 1, SoundCloud = 2 }
-#[repr(u8)] pub enum Origin { Local = 0, Spotify = 1, SoundCloud = 2 }
+#[repr(u8)]
+pub enum ProviderId {
+    Deezer = 1, Itunes = 2, MusicBrainz = 3, SoundCloud = 4,
+    Audius = 5, Piped = 6, OpenSubsonic = 7, Spotify = 8, Custom = 9,
+}
+
+#[repr(u8)]
+pub enum Origin {
+    Local = 0, Deezer = 1, Itunes = 2, MusicBrainz = 3, SoundCloud = 4,
+    Audius = 5, Piped = 6, OpenSubsonic = 7, Spotify = 8, Custom = 9,
+}
+
+#[repr(u8)]
+pub enum ResolverId {
+    LocalMatch = 0, OpenSubsonic = 1, Audius = 2, Piped = 3,
+    SoundCloudWeb = 4, Cobalt = 5, YtDlpSidecar = 6, CustomHttp = 7,
+}
+
 #[repr(u8)] pub enum Availability { Offline = 0, RemoteOnly = 1, Downloading = 2, Missing = 3, Unavailable = 4 }
+
+#[repr(u8)]
+pub enum AudioFormat { Flac = 0, Alac = 1, Wav = 2, Aiff = 3, Opus = 4, Aac = 5, Vorbis = 6, Mp3 = 7, Unknown = 255 }
+
+#[repr(u8)]
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+pub enum QualityTier { LowLossy = 0, StandardLossy = 1, HighLossy = 2, Lossless = 3 }
+
+#[repr(u8)]
+pub enum FormatPreference {
+    PreferFlacLossless = 0,  // по умолчанию: честный FLAC > прочий lossless > high lossy > standard lossy
+    BalancedLossy = 1,       // для экономии кэша / мобильной сети (Opus/AAC/MP3 без тяжёлых FLAC)
+}
+
+pub struct FormatBadge {
+    pub format: AudioFormat,
+    pub file_ext: String,            // каноническое расширение без точки: "flac", "mp3", "m4a", "opus", "webm", "ogg", "wav"
+    pub is_lossless: bool,
+    pub bit_depth: Option<u8>,       // 16, 24 (для FLAC/ALAC/WAV)
+    pub sample_rate_hz: Option<u32>, // 44100, 48000, 96000...
+    pub bitrate_kbps: Option<u16>,   // для lossy
+}
 
 pub struct ExternalId { pub provider: ProviderId, pub id: String }
 
@@ -190,7 +231,8 @@ pub struct TrackRow {
     pub duration_ms: u32,
     pub origin: Origin,
     pub availability: Availability,
-    pub artwork_thumb: Option<String>, // путь относительно cache_dir, 96 px
+    pub format_badge: Option<FormatBadge>, // плашка "FLAC 24/96", "FLAC", "MP3 320", "OPUS" из лучшего media_file трека
+    pub artwork_thumb: Option<String>,     // путь относительно cache_dir, 96 px
 }
 
 pub enum TrackScope { Library, Offline, Album(AlbumId), Artist(ArtistId), Playlist(PlaylistId) }
@@ -215,9 +257,10 @@ pub mod fractional_index { pub fn between(a: Option<&str>, b: Option<&str>) -> S
 #### 2.4.2 `aether-core` — публичный фасад (единственный вход для UI)
 ```rust
 pub struct CoreConfig {
-    pub cache_limit_bytes: u64,      // квота для невыбранного (неприколотого) кэша
-    pub download_concurrency: u8,    // по умолчанию 3
-    pub scan_threads: Option<u8>,    // None = min(ядра-1, 4)
+    pub cache_limit_bytes: u64,            // квота для неприколотого (pinned = 0) кэша
+    pub download_concurrency: u8,          // по умолчанию 3
+    pub scan_threads: Option<u8>,          // None = min(ядра-1, 4)
+    pub format_pref: FormatPreference,     // по умолчанию PreferFlacLossless
 }
 
 pub struct AetherCore { /* Arc<Inner> */ }
@@ -266,6 +309,7 @@ impl SearchApi {
 impl PlaybackApi {                     // все методы мгновенные, подтверждение — через события
     pub fn play_list(&self, h: ListHandle, start_index: u32, origin: QueueOrigin);
     pub fn play_tracks(&self, ids: Vec<TrackId>, start_index: u32, origin: QueueOrigin);
+    pub fn play_remote(&self, key: RemoteKey); // старт временной загрузки (pinned=0) и мгновенное воспроизведение через SourceSpec::Growing
     pub fn play_item(&self, item: QueueItemId);
     pub fn pause(&self); pub fn resume(&self); pub fn toggle(&self);
     pub fn next(&self); pub fn previous(&self);       // previous: >3 с → в начало трека
@@ -294,11 +338,13 @@ impl PlaylistApi {
     pub async fn add_tracks(&self, id: PlaylistId, ids: Vec<TrackId>, before: Option<PlaylistItemId>) -> Result<(), CoreError>;
     pub async fn move_items(&self, id: PlaylistId, items: Vec<PlaylistItemId>, before: Option<PlaylistItemId>) -> Result<(), CoreError>;
     pub async fn remove_items(&self, id: PlaylistId, items: Vec<PlaylistItemId>) -> Result<(), CoreError>;
-    pub fn import(&self, url: String) -> ImportTicket;          // ссылка на плейлист Spotify/SoundCloud
+    pub fn import(&self, url: String) -> ImportTicket;          // ссылка на открытый плейлист Deezer/SoundCloud/Audius/Piped (и опц. Spotify)
 }
 
 impl OfflineApi {
-    /// Создаёт трек (RemoteOnly), external_ref и задание загрузки. Возвращается сразу.
+    /// Создаёт трек (RemoteOnly), external_ref и задание загрузки (с выбором лучшего формата по FormatPreference,
+    /// предпочитая FLAC). Если трек уже играл во временном кэше (pinned=0), закрепляет файл (pinned=1) без перекачки
+    /// (либо ставит фоновый апгрейд, если появился lossless-кандидат). Возвращается сразу.
     pub async fn add_remote_to_library(&self, key: RemoteKey) -> Result<TrackId, CoreError>;
     pub fn pause(&self, job: DownloadJobId);  pub fn resume(&self, job: DownloadJobId);
     pub fn cancel(&self, job: DownloadJobId); pub fn retry(&self, job: DownloadJobId);
@@ -456,21 +502,36 @@ pub trait CatalogProvider: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait AudioResolver: Send + Sync {
-    fn id(&self) -> ResolverId;                                    // SoundCloud | LocalMatch | ...
-    /// Кандидаты со скорингом. Дескриптор кандидата стабилен (не содержит подписанных URL с истечением срока).
-    async fn resolve(&self, meta: &RemoteTrackMeta, cancel: CancellationToken) -> Result<Vec<AudioCandidate>, ProviderError>;
+    fn id(&self) -> ResolverId;
+    /// Кандидаты со скорингом совпадения и качества формата. Дескриптор стабилен (без протухающих подписанных URL).
+    async fn resolve(&self, meta: &RemoteTrackMeta, pref: FormatPreference, cancel: CancellationToken)
+        -> Result<Vec<AudioCandidate>, ProviderError>;
     /// Свежий URL/план загрузки непосредственно перед скачиванием (подписанные URL протухают).
-    async fn fetch_plan(&self, c: &AudioCandidate) -> Result<FetchPlan, ProviderError>; // Progressive{url} | Hls{segments} | LocalFile{path}
+    async fn fetch_plan(&self, c: &AudioCandidate) -> Result<FetchPlan, ProviderError>; // Progressive{url,headers} | Hls{segments} | LocalFile{path}
 }
 
+pub struct AudioCandidate {
+    pub resolver: ResolverId,
+    pub locator: String,             // стабильный ID трека/видео/файла у резолвера (не подписанный URL)
+    pub format: AudioFormat,         // ожидаемый кодек (Flac, Opus, Aac, Mp3...)
+    pub expected_ext: Option<String>,// ожидаемое расширение ("flac", "webm", "m4a", "mp3"); фактическое уточнит symphonia
+    pub tier: QualityTier,           // Lossless > HighLossy > StandardLossy > LowLossy
+    pub bitrate_kbps: Option<u16>,
+    pub match_score: f32,            // 0.0..=1.0 от matcher.rs
+}
+
+/// Опциональная авторизация: нужна только для пользовательских серверов (OpenSubsonic, свой Cobalt с Api-Key)
+/// или необязательного Spotify PKCE. Базовые каталоги и резолверы работают без ProviderAuth.
 #[async_trait::async_trait]
 pub trait ProviderAuth: Send + Sync {
-    async fn login(&self, host: &dyn PlatformHost, cancel: CancellationToken) -> Result<(), ProviderError>; // PKCE + loopback 127.0.0.1
+    async fn login(&self, host: &dyn PlatformHost, cancel: CancellationToken) -> Result<(), ProviderError>;
     async fn access_token(&self) -> Result<AccessToken, ProviderError>;  // refresh по требованию, single-flight
     async fn logout(&self) -> Result<(), ProviderError>;
 }
 ```
-Matcher (`matcher.rs`): 1) точное совпадение ISRC; 2) нормализованные «исполнитель + название» (без «feat.», «Remastered», скобок) + длительность ±3 с; порог скоринга настраивается; ниже порога — `NeedsMatch`, пользователь подтверждает вручную.
+Matcher и выбор лучшего кандидата (`matcher.rs` + `quality.rs`):
+1. **Совпадение трека (`match_score`):** точное совпадение `ISRC` → `1.0`; иначе нормализованные «исполнитель + название» (без `feat.`, `Remastered`, скобок) + длительность `±3 с` (30-секундные сниппеты SoundCloud Go+ с флагом `snipped` отбраковываются сразу). Ниже порога — `NeedsMatch`, пользователь подтверждает вручную.
+2. **Ранжирование качества среди валидных кандидатов (`FormatPreference::PreferFlacLossless`):** кандидаты с `match_score ≥ порога` сортируются по ключу `(QualityTier, format_priority, bitrate_kbps, match_score)`, где `format_priority` строго ставит **честный `.flac` на первое место**: `FLAC > ALAC (.m4a) > WAV/AIFF > Opus (≥128k) > MP3 (320k) / AAC (≥256k) > AAC/MP3/Vorbis (128–192k)`.
 
 #### 2.4.6 `aether-downloads`
 ```rust
@@ -508,12 +569,12 @@ sequenceDiagram
     Core->>DB: tx: tracks(RemoteOnly) + external_refs + download_jobs(Queued)
     Core-->>UI: TrackId (сразу)
     Core-->>UI: LibraryChanged
-    DL->>R: resolve(meta) → кандидаты → лучший
+    DL->>R: resolve(meta, PreferFlacLossless) → кандидаты → лучший (FLAC > lossless > lossy)
     DL->>R: fetch_plan(кандидат) → свежий URL
     DL->>Net: GET (Range с bytes_done) → файл .part, хэш blake3 на лету
     DL-->>UI: Download(progress) ≤ 4 Гц
-    DL->>DL: Verifying: probe symphonia + размер
-    DL->>DL: атомарный rename .part → cache/audio/ab/cd/<hash>.<ext>
+    DL->>DL: Verifying: probe symphonia → (container, codec) → каноническое расширение file_ext
+    DL->>DL: атомарный rename .part → cache/audio/ab/cd/<hash>.<file_ext>
     DL->>DB: tx: media_files + cache_entries(pinned=1) + tracks.availability=Offline + job Done
     Core-->>UI: LibraryChanged + Download(Done)
 ```
@@ -559,7 +620,29 @@ sequenceDiagram
 - **Падение во время загрузки** → при старте задания в `Downloading/Verifying` → `Queued`; `.part`-файлы без задания удаляются; докачка с `bytes_done` через `Range`.
 - **Смена пути контейнера на iOS после обновления** → все пути в БД хранятся относительно `data_dir` / `cache_dir` / корня медиатеки.
 - **Паники через FFI** → `panic = "unwind"` в release (flutter_rust_bridge перехватывает панику на границе и превращает в ошибку Dart).
-- **Секреты** → токены только в `SecretStore`, никогда в SQLite и логах; client secret в бинарник не встраивается (PKCE).
+- **Секреты** → токены и ключи пользовательских серверов (OpenSubsonic, свой Cobalt `Api-Key`, опциональный Spotify PKCE) хранятся только в `SecretStore`, никогда в SQLite и логах; базовый онлайн-поиск и скачивание вообще не требуют секретов.
+
+### 2.7 Политика аудиоформатов, расширений файлов и приоритета FLAC
+
+| Ранг (`quality_rank`) | Категория | Формат / кодек | Каноническое расширение (`file_ext`) | Декодер в `aether-audio` |
+|---|---|---|---|---|
+| **1000+** | Lossless (предпочтительный) | **FLAC** (16/24-bit, 44.1–192 кГц) | `flac` | `symphonia` (`flac`) |
+| **900+** | Lossless | **ALAC** (Apple Lossless в MP4) | `m4a` | `symphonia` (`isomp4` + `alac`) |
+| **850+** | Lossless (несжатый PCM) | **WAV / AIFF** | `wav`, `aiff` | `symphonia` (`wav`, `aiff`) |
+| **500–599** | High-bitrate Lossy | **Opus** ≥ 128 кбит/с (Ogg или WebM/Matroska) | `opus` (Ogg) / `webm` (Matroska) | `symphonia` демуксер + `libopus` |
+| **450–499** | High-bitrate Lossy | **AAC** ≥ 256 кбит/с, **MP3** 320 кбит/с, **Vorbis** ≥ 256 кбит/с | `m4a`, `mp3`, `ogg` | `symphonia` (`aac`, `mp3`, `vorbis`) |
+| **200–449** | Standard / Low Lossy | **Opus** 64–96k, **AAC** 128–192k, **MP3** 128–256k, **Vorbis** < 256k | `opus`/`webm`, `m4a`, `mp3`, `ogg` | `symphonia` / `libopus` |
+
+**Обязательные инженерные правила работы с расширениями и качеством:**
+1. **Предпочтение честного `.flac` во всех контурах:**
+   - При сканировании локальных папок, если один и тот же трек найден в двух форматах (например, `track.mp3` и `track.flac`) либо к ранее скачанному кэшированному `.webm`/`.mp3` позже добавлен локальный `.flac`, оба файла привязываются к записи `tracks` через `media_files`, а `source_opener.rs` всегда выбирает запись с максимальным `quality_rank` (при равенстве ранга — локальный файл `kind = 0` предпочтительнее кэшированного `kind = 1`).
+   - При онлайн-резолвинге (`ResolverRegistry`) кандидаты из `LocalMatch`, домашнего `OpenSubsonic` (`raw` без транскодинга), `Cobalt` (`audioFormat: "best"` на lossless-источниках вроде Bandcamp) и `yt-dlp` (`bestaudio[acodec=flac]/bestaudio`) всегда побеждают lossy-потоки.
+   - Стемы (`aether-stems`) и экспорт трека с эффектами (`SoundApi::export`) по умолчанию сохраняются в **`.flac`**.
+2. **Запрет на фальшивый FLAC (никакого lossy → FLAC транскодинга):**
+   - Если бесплатный онлайн-источник отдаёт lossy-поток (`MP3 128/320`, `WebM/Opus 160`, `M4A/AAC 128`), загрузчик сохраняет его **в исходном контейнере без перекодирования**. Перегонять `MP3` или `Opus` в `.flac` запрещено: это увеличивает расход диска в 4–5 раз без добавления информации и обманывает плашку `FormatBadge` в UI.
+3. **Расширение в кэше определяется по сигнатуре файла, а не по URL:**
+   - Входные фильтры сканера (`aether-library/walk.rs`) пропускают регистронезависимый список расширений: `flac`, `mp3`, `wav`, `aiff`, `aif`, `ogg`, `oga`, `opus`, `m4a`, `mp4`, `aac`, `webm`, `mka`.
+   - При скачивании из сети URL часто не содержит расширения, а HTTP `Content-Type` бывает `application/octet-stream` или `video/webm`. Поэтому `aether-downloads/verify.rs` открывает `.part` через `symphonia`, определяет фактическую пару `(container, codec)` по magic bytes, вычисляет каноническое `file_ext` по таблице выше и только затем переименовывает файл в `cache/audio/ab/cd/<blake3>.<file_ext>`. Нераспознанный или битый контейнер не публикуется в кэш и переводит задание на следующий кандидат каскада.
 
 ---
 
@@ -624,7 +707,7 @@ CREATE TABLE tracks (
   genre                TEXT,
   duration_ms          INTEGER NOT NULL DEFAULT 0,
   isrc                 TEXT,
-  origin               INTEGER NOT NULL CHECK (origin IN (0,1,2)),            -- 0 local, 1 spotify, 2 soundcloud
+  origin               INTEGER NOT NULL CHECK (origin BETWEEN 0 AND 9),       -- 0 local, 1 deezer, 2 itunes, 3 musicbrainz, 4 soundcloud, 5 audius, 6 piped, 7 opensubsonic, 8 spotify, 9 custom
   availability         INTEGER NOT NULL CHECK (availability BETWEEN 0 AND 4), -- 0 offline, 1 remote_only, 2 downloading, 3 missing, 4 unavailable
   in_library           INTEGER NOT NULL DEFAULT 1 CHECK (in_library IN (0,1)), -- 0 = есть только в импортированном плейлисте
   artwork_id           INTEGER REFERENCES artworks(id) ON DELETE SET NULL,
@@ -661,8 +744,11 @@ CREATE TABLE media_files (
   size_bytes     INTEGER NOT NULL,
   mtime_ns       INTEGER NOT NULL,
   partial_hash   BLOB,                                     -- первые+последние 64 КБ + размер: распознавание переносов
+  file_ext       TEXT    NOT NULL,                         -- каноническое расширение без точки в нижнем регистре: 'flac','mp3','m4a','opus','webm','ogg','wav','aiff'
   codec          TEXT    NOT NULL,
   container      TEXT,
+  is_lossless    INTEGER NOT NULL DEFAULT 0 CHECK (is_lossless IN (0,1)),
+  quality_rank   INTEGER NOT NULL DEFAULT 0,               -- FLAC (1000+) > ALAC (900+) > WAV/AIFF (850+) > lossy по кодеку/битрейту
   sample_rate    INTEGER,
   channels       INTEGER,
   bit_depth      INTEGER,
@@ -671,12 +757,12 @@ CREATE TABLE media_files (
   CHECK ((kind = 0 AND root_id IS NOT NULL) OR (kind = 1 AND root_id IS NULL))
 ) STRICT;
 CREATE UNIQUE INDEX ux_media_files_path ON media_files(IFNULL(root_id, 0), path);
-CREATE INDEX ix_media_files_track       ON media_files(track_id);
+CREATE INDEX ix_media_files_track_best  ON media_files(track_id, quality_rank DESC, kind ASC);
 CREATE INDEX ix_media_files_hash        ON media_files(partial_hash) WHERE partial_hash IS NOT NULL;
 
 -- Связь сущностей с внешними каталогами (полиморфная, без FK; очистка триггерами).
 CREATE TABLE external_refs (
-  provider     INTEGER NOT NULL CHECK (provider IN (1,2)),     -- 1 spotify, 2 soundcloud
+  provider     INTEGER NOT NULL CHECK (provider BETWEEN 1 AND 9), -- 1 deezer..9 custom (см. ProviderId)
   entity_kind  INTEGER NOT NULL CHECK (entity_kind BETWEEN 0 AND 3), -- 0 track, 1 album, 2 artist, 3 playlist
   external_id  TEXT    NOT NULL,
   entity_id    INTEGER NOT NULL,
@@ -865,14 +951,15 @@ Aether/
 │   └── adr/
 │       ├── 0001-stack.md
 │       ├── 0002-threading-model.md
-│       └── 0003-spotify-metadata-only.md
+│       └── 0003-free-online-and-flac-priority.md
 ├── crates/
 │   ├── aether-domain/
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   │       ├── lib.rs
 │   │       ├── ids.rs                # ньютайпы ID
-│   │       ├── enums.rs              # Origin, Availability, ProviderId, RepeatMode ...
+│   │       ├── enums.rs              # Origin, Availability, ProviderId, ResolverId, RepeatMode ...
+│   │       ├── format.rs             # AudioFormat, QualityTier, FormatPreference, FormatBadge, расчёт quality_rank
 │   │       ├── track.rs              # TrackRow, TrackDetails
 │   │       ├── album.rs
 │   │       ├── artist.rs
@@ -981,25 +1068,21 @@ Aether/
 │   │   └── src/
 │   │       ├── lib.rs
 │   │       ├── traits.rs             # CatalogProvider, AudioResolver, ProviderAuth
-│   │       ├── registry.rs
+│   │       ├── registry.rs           # каскадный опрос резолверов и фоллбэк каталогов
+│   │       ├── quality.rs            # ранжирование кандидатов (FLAC-first) и канонические file_ext
 │   │       ├── http.rs               # общий reqwest-клиент, rate limit, Retry-After, таймауты
-│   │       ├── auth/
-│   │       │   ├── mod.rs
-│   │       │   ├── pkce.rs
-│   │       │   ├── loopback.rs       # временный HTTP-слушатель на 127.0.0.1:<порт>
-│   │       │   └── token.rs          # single-flight refresh, хранение в SecretStore
-│   │       ├── spotify/
-│   │       │   ├── mod.rs
-│   │       │   ├── api.rs
-│   │       │   ├── dto.rs
-│   │       │   └── map.rs
-│   │       ├── soundcloud/
-│   │       │   ├── mod.rs
-│   │       │   ├── api.rs
-│   │       │   ├── dto.rs
-│   │       │   ├── map.rs
-│   │       │   └── resolver.rs
-│   │       ├── local_resolver.rs     # совпадение с уже имеющимися файлами
+│   │       ├── deezer/               # бесключевой поиск треков/альбомов/плейлистов + ISRC
+│   │       ├── itunes/               # бесключевой резервный поиск каталога
+│   │       ├── musicbrainz/          # открытые метаданные + Cover Art Archive
+│   │       ├── soundcloud/           # Web v2: динамический client_id из JS-бандла, поиск и потоки (отсев Go+ snipped)
+│   │       ├── audius/               # открытый поиск + прямой поток /v1/tracks/{id}/stream
+│   │       ├── piped/                # пул публичных инстансов с health-check → WebM/Opus и M4A/AAC
+│   │       ├── opensubsonic/         # свой Navidrome/Gonic сервер (стриминг и кэш родного FLAC)
+│   │       ├── cobalt.rs             # self-hosted Cobalt API v10+ (Api-Key, audioFormat="best")
+│   │       ├── ytdlp.rs              # #[cfg(feature="desktop")] опциональный локальный sidecar yt-dlp
+│   │       ├── spotify/              # опциональный импорт плейлистов (PKCE), не требуется для базовой работы
+│   │       ├── auth/                 # PKCE/loopback/SecretStore для опциональных аккаунтов и серверов
+│   │       ├── local_resolver.rs     # совпадение с уже имеющимися локальными файлами (приоритет FLAC)
 │   │       └── matcher.rs            # скоринг ISRC / название+исполнитель+длительность
 │   ├── aether-downloads/
 │   │   ├── Cargo.toml
@@ -1174,16 +1257,16 @@ Aether/
 - **Спайк 1b (параллельно):** Flutter + flutter_rust_bridge, окно со списком 50k строк из Rust через `ListHandle` → замер idle RSS и времени до первого кадра на Windows.
 - **DoD:** тесты миграции и FTS зелёные; проверены FTS5 и версия SQLite ≥ 3.43; вставка 50k ≤ 5 с; префиксный поиск p95 ≤ 10 мс; цифры спайка записаны. Решение «Flutter остаётся» фиксируется в ADR 0001.
 
-### Этап 2 — Медиатека: сканер, теги, обложки, наблюдение
-- `aether-library`: walk → diff → probe → ingest, переносы по частичному хэшу, обложки с дедупликацией и миниатюрами, watcher.
+### Этап 2 — Медиатека: сканер, теги, обложки, приоритет форматов, наблюдение
+- `aether-library`: walk (регистронезависимый фильтр расширений `flac`, `mp3`, `wav`, `aiff`, `ogg`, `opus`, `m4a`, `aac`, `webm`, `mka`) → diff → probe (определение реального контейнера/кодека и `quality_rank` с приоритетом FLAC) → ingest, переносы по частичному хэшу, обложки с дедупликацией и миниатюрами, watcher.
 - `aether-cli scan <dir>` с прогрессом.
-- **DoD:** скан набора на 10k файлов завершается, битые файлы не останавливают скан; повторный скан без изменений ≤ 1,5 с; отмена ≤ 200 мс; пиковый RSS ядра во время скана записан и ≤ бюджета (предварительно 60 МБ); дубли обложек альбома → одна запись в `artworks`.
+- **DoD:** скан набора на 10k файлов завершается, битые файлы и файлы с неверным расширением не останавливают скан; при наличии дубля трека в `.mp3` и `.flac` лучшим файлом (`ix_media_files_track_best`) выбирается `.flac`, а `TrackRow.format_badge` отдаёт `FLAC`; повторный скан без изменений ≤ 1,5 с; отмена ≤ 200 мс; пиковый RSS ядра во время скана записан и ≤ бюджета (предварительно 60 МБ); дубли обложек альбома → одна запись в `artworks`.
 
 ### Этап 3 — Аудиодвижок
-- `aether-audio` полностью: symphonia + Opus, cpal, rubato, кольцо с протоколом flush, gapless, предзагрузка, громкость/ReplayGain, fade, смена/потеря устройства, `CaptureOutput`.
+- `aether-audio` полностью: `symphonia` (FLAC 16/24-bit до 192 кГц, ALAC/AAC `.m4a`, MP3, WAV/AIFF, OGG Vorbis, MKV/WebM) + декодер `Opus` (`.opus` и `.webm`), `cpal`, `rubato`, кольцо с протоколом flush, gapless, предзагрузка, громкость/ReplayGain, fade, смена/потеря устройства, `CaptureOutput`.
 - `aether-cli play <file...>` (с клавишами пауза/перемотка/следующий).
 - Звуковая лаборатория, часть движка (раздел 7): `FxChain` со всеми блоками кроме стемов, сглаживание параметров, отзывчивый режим, A-B луп, метры; `aether-cli fx <file> --speed --pitch --eq ...`.
-- **DoD:** все форматы из fixtures декодируются; gapless-тест: рендер разрезанной синусоиды через `CaptureOutput` без разрыва (скачок между соседними сэмплами ниже порога); точность перемотки ±50 мс; `assert_no_alloc` не срабатывает; soak-тест 300 треков — дрейф RSS ≤ 2 МБ, 0 underrun; ручная проверка отключения наушников на реальном устройстве; при нейтральных параметрах выход бит-в-бит равен декодированному сигналу (при совпадении частот); точность тона ±1 цент на синусе 440 Гц, темпа ±0,5% по длительности; АЧХ эквалайзера совпадает с расчётной ±0,5 дБ; стык лупа без скачка; изменение параметра в отзывчивом режиме слышно ≤ 80 мс; загрузка CPU полной цепочки записана в `PERF_BUDGET.md`.
+- **DoD:** все форматы и расширения из fixtures декодируются (включая `FLAC` 16/24-bit, `ALAC .m4a`, `AAC .m4a`, `MP3`, `WAV`, `OGG Vorbis`, `Ogg Opus .opus`, `WebM Opus .webm`); gapless-тест: рендер разрезанной синусоиды через `CaptureOutput` без разрыва (скачок между соседними сэмплами ниже порога); точность перемотки ±50 мс; `assert_no_alloc` не срабатывает; soak-тест 300 треков — дрейф RSS ≤ 2 МБ, 0 underrun; ручная проверка отключения наушников на реальном устройстве; при нейтральных параметрах выход бит-в-бит равен декодированному сигналу (при совпадении частот); точность тона ±1 цент на синусе 440 Гц, темпа ±0,5% по длительности; АЧХ эквалайзера совпадает с расчётной ±0,5 дБ; стык лупа без скачка; изменение параметра в отзывчивом режиме слышно ≤ 80 мс; загрузка CPU полной цепочки записана в `PERF_BUDGET.md`.
 
 ### Этап 4 — Ядро и UI MVP (локальный плеер)
 - `aether-core`: фасад, EventBus с коалесцированием, реестр `ListHandle`, очередь (shuffle/repeat/«играть следующим»), playback controller с предзагрузкой, плейлисты, сохранение состояния, `desktop_host` (SMTC через souvlaki).
@@ -1192,18 +1275,18 @@ Aether/
 - Звуковая лаборатория, часть ядра и UI: `SoundApi`, таблицы `sound_presets`/`track_sound`, встроенные пресеты, панель `sound_lab` (без стемов), волна для лупа, горячие клавиши.
 - **DoD:** холодный старт до интерактивного окна на БД 20k треков ≤ 400 мс; прокрутка 50k строк без пропуска кадров (Flutter DevTools, profile-сборка); очередь и позиция восстанавливаются после перезапуска; медиаклавиши и SMTC работают; idle RSS всего процесса записан и ≤ бюджета из спайка.
 
-### Этап 5 — Онлайн-каталоги
-- `aether-providers`: общий HTTP-клиент, OAuth PKCE + loopback, Spotify (поиск, треки, импорт плейлистов как метаданных), SoundCloud (поиск, резолвер аудио), local resolver, matcher.
-- Ядро: `SearchApi::remote`, `AuthApi`, `PlaylistApi::import`, LRU удалённых результатов.
-- Flutter: вкладки удалённых результатов в поиске, раздел «Аккаунты», импорт по ссылке, ручное подтверждение совпадений `NeedsMatch`.
-- **DoD:** тесты на `wiremock` (поиск, пагинация, 401 → refresh, 429 → Retry-After); токены только в Credential Manager (проверка: в SQLite и логах их нет); отмена удалённого поиска при новом вводе; ручная проверка входа в оба сервиса с реальными ключами.
+### Этап 5 — Бесплатные онлайн-каталоги и каскад резолверов (0 API-ключей)
+- `aether-providers`: общий HTTP-клиент с rate limit, бесключевые каталоги (`DeezerPublic` с ISRC, резерв `ItunesPublic` и `MusicBrainz`, `SoundCloud Web v2` с автоизвлечением `client_id`, `Audius`, `Piped`), каскад `AudioResolver` (`LocalMatch` → опц. `OpenSubsonic` → `Audius` / `Piped` / `SoundCloud Web v2` → опц. `Cobalt` v10 `Api-Key` и десктопный `yt-dlp` sidecar), `matcher.rs` + `quality.rs` (приоритет `FLAC`, отсев 30-секундных превью SoundCloud Go+). Опциональный импорт плейлистов по публичным ссылкам (и Spotify PKCE как необязательное дополнение).
+- Ядро: `SearchApi::remote`, `PlaylistApi::import`, LRU удалённых результатов, настройки источников (свой сервер `OpenSubsonic` / домашний `Cobalt`).
+- Flutter: вкладки онлайн-поиска (работают сразу без логина), плашки форматов (`FLAC`, `OPUS`, `MP3`), подключение своих серверов в настройках, импорт плейлистов по ссылке, ручное подтверждение совпадений `NeedsMatch`.
+- **DoD:** тесты на `wiremock` (поиск, фоллбэк каталога при 429/5xx, автообновление `client_id` SoundCloud при 401, переключение инстансов Piped, отсев 30-секундных сниппетов, выбор `FLAC`-кандидата поверх `MP3`/`Opus` при `PreferFlacLossless`); секреты пользовательских серверов — только в Credential Manager; отмена удалённого поиска при новом вводе; живая проверка поиска и резолвинга через `aether-cli search --remote` без единого API-ключа.
 
-### Этап 6 — Офлайн, загрузки, кэш, упаковка
-- `aether-downloads`: менеджер, машина состояний, Range-докачка, HLS, проверка, атомарная публикация, квота/LRU, восстановление после падения.
-- Ядро: `OfflineApi`, воспроизведение из `.part` через `SourceSpec::Growing`, офлайн-режим по `network_state`.
-- Flutter: кнопка «В медиатеку» на удалённых треках, экран загрузок, индикаторы доступности в строках, раздел кэша в настройках.
+### Этап 6 — Офлайн, потоковое прослушивание из кэша, загрузки, упаковка
+- `aether-downloads`: менеджер, машина состояний, Range-докачка, HLS, верификация контейнера через `symphonia` с присвоением честного расширения (`flac`, `m4a`, `webm`, `opus`, `mp3`, `ogg`, `wav`) без перекодирования lossy → FLAC, атомарная публикация, квота/LRU, восстановление после падения.
+- Ядро: `PlaybackApi::play_remote` (мгновенное прослушивание растущего `.part` через `SourceSpec::Growing` с `pinned = 0`), `OfflineApi::add_remote_to_library` (закрепление `pinned = 1` без перекачки и апгрейд при появлении `.flac`-файла), офлайн-режим по `network_state`.
+- Flutter: прослушивание онлайн-трека в один клик, кнопка «В медиатеку», экран загрузок, индикаторы доступности и плашки форматов (`FLAC 24/96`, `MP3 320`, `OPUS`) в строках и плеер-баре, раздел кэша и выбора приоритета формата в настройках.
 - Упаковка Windows (MSIX или Inno Setup), сбор логов, регрессионные замеры производительности.
-- **DoD:** убийство процесса во время загрузки → после перезапуска докачка с места остановки; лимит кэша соблюдается, закреплённые (в медиатеке) файлы не вытесняются; с отключённой сетью воспроизводится вся офлайн-медиатека; UI не теряет кадры при 3 параллельных загрузках и идущем скане.
+- **DoD:** убийство процесса во время загрузки → после перезапуска докачка с места остановки; файл без расширения в URL после `verify.rs` получает точное расширение своего реального кодека (проверка на FLAC, WebM/Opus, M4A/AAC, MP3); при добавлении локального `.flac` для уже закэшированного lossy-трека воспроизведение переключается на `.flac`; лимит кэша соблюдается, закреплённые (`pinned = 1`) файлы не вытесняются; с отключённой сетью воспроизводится вся офлайн-медиатека; UI не теряет кадры при 3 параллельных загрузках и идущем скане.
 
 ### Этап 7 (после MVP) — Стемы и экспорт
 - `aether-stems`: загрузка и проверка модели, STFT вне графа, инференс чанками, запись стемов в кэш; `aether-cli stems <file>`.
@@ -1230,11 +1313,10 @@ flowchart LR
 
 | Что | Почему важно | Как закрыть |
 |---|---|---|
-| Ключи Spotify Developer и текущие ограничения Development Mode | Лимиты пользователей/запросов и правила для redirect URI (loopback-адрес `127.0.0.1`) меняются | Проверить актуальную документацию и условия перед Этапом 5 |
-| Доступ к SoundCloud API и поддержка PKCE без client secret | Если провайдер требует секрет — нужен минимальный бэкенд для обмена токена (в клиент секрет не встраивается) | Проверить при регистрации приложения; при необходимости ADR «token exchange backend» |
-| Какие потоки SoundCloud отдаёт API для конкретных треков | Зашифрованные HLS-потоки не обрабатываются; трек помечается `Unavailable` для офлайна | Выяснить на реальных ответах API в Этапе 5 |
+| Пул живых публичных инстансов Piped / Invidious | Публичные узлы периодически уходят в офлайн или включают лимиты | Держать обновляемый список URL в настройках + автопереключение по health-check; на десктопе резервировать локальным `yt-dlp`, для дома/мобильных — локальным Docker `cobalt` |
+| Парсинг публичного `client_id` SoundCloud Web v2 | SoundCloud иногда меняет имена стартовых JS-бандлов; зашифрованные или платные Go+ потоки (`snipped`) не годятся для полного офлайна | Регулярка по бандлам + кэш `client_id` с автосбросом на 401/403; треки с `snipped` отсеивать в `matcher.rs` и передавать следующему резолверу каскада |
 | Реальный idle RSS Flutter на Windows | Определяет бюджет памяти и окончательность выбора UI | Спайк 1b |
-| Поддержка Opus в symphonia | Нужен ли `libopus` и как он собирается под все 4 платформы | Проверить на Этапе 3 |
+| Сборка `libopus` и демультиплексирование `WebM/Opus` в `symphonia` | Онлайн-потоки из Piped/`yt-dlp`/`cobalt` чаще всего приходят в `WebM/Opus`; нужна чистая сборка под Windows (и позже под macOS/iOS/Android) | Проверить и закрепить на Этапе 3 на реальных стримовых файлах |
 | Лицензия весов модели стемов (Demucs/HT-Demucs) | Код Demucs — MIT, но условия коммерческого распространения весов неоднозначны; влияет на то, можно ли класть модель в сборку | Проверить перед Этапом 7; до тех пор модель только скачивается по запросу пользователя |
 | Размер модели стемов, пиковая RAM и время инференса на CPU | Определяет размер чанка и выбор модели (полная/облегчённая) | Замер в начале Этапа 7 через `aether-cli stems` |
 | Актуальный API крейта `signalsmith-stretch` (задержка, пресеты качества, форманты) | От этого зависит точный вид `stretch.rs` и компенсация задержки в позиции | Прочитать docs.rs и протестировать на Этапе 3; при нехватке функций — прямой FFI к C++-библиотеке (MIT) |
